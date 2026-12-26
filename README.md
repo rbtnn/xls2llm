@@ -116,7 +116,7 @@ Option Explicit
 ## 制限
 
 - **読み取り専用**です。VBA やセルの書き戻しは行いません。
-- VBA の展開とコード取得には `calamine` を使用します。
+- VBA の展開とコード取得には `calamine`（BIFF8 の UTF-16 `PtgStr` 長さ計算を修正したローカルパッチ）を使用します。
   - モジュール種別（標準 / クラス / ドキュメント / フォーム）の詳細は取得できません。
   - VBA のコードページ、`ThisWorkbook` とシートの対応、フォームのコントロール情報は取得できません。
   - パスワード保護・デジタル署名の検出は未実装です。
@@ -182,6 +182,7 @@ xls2llm/
 │   │   ├── core/           # workbook / Markdown / XLS forms
 │   │   ├── cli/            # xls2llm コマンド
 │   │   └── wasm/           # WebAssembly 出力
+│   ├── vendor/calamine/    # BIFF8 UTF-16 文字列の修正を含むローカルパッチ
 │   ├── build-wasm.sh
 │   └── README.md
 ├── tests/
