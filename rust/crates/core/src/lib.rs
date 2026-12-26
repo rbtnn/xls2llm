@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::fmt::Write as FmtWrite;
 
 pub mod vba;
+pub mod vba_lint;
 pub mod xls_forms;
 
 const DEFAULT_MAX_ROWS: usize = 500;
@@ -388,6 +389,16 @@ pub fn render_workbook(
         let _ = writeln!(&mut out);
     }
 
+    let vba_diagnostics = if opts.include_vba {
+        let sources: Vec<(String, String)> = vba_modules
+            .iter()
+            .map(|(name, code, _)| (name.clone(), code.clone()))
+            .collect();
+        vba_lint::analyze_modules(&sources)
+    } else {
+        Vec::new()
+    };
+
     if has_vba && opts.include_vba {
         let _ = writeln!(&mut out, "## VBA Project");
         let _ = writeln!(&mut out);
@@ -442,6 +453,40 @@ pub fn render_workbook(
             let _ = writeln!(&mut out, "{}", fence);
             let _ = writeln!(&mut out);
         }
+    }
+
+    if opts.include_vba && !vba_modules.is_empty() {
+        let errors = vba_diagnostics
+            .iter()
+            .filter(|d| d.severity == "error")
+            .count();
+        let warnings_count = vba_diagnostics
+            .iter()
+            .filter(|d| d.severity == "warning")
+            .count();
+        let _ = writeln!(&mut out, "## VBA Static Analysis");
+        let _ = writeln!(&mut out);
+        let _ = writeln!(&mut out, "- Errors: {}", errors);
+        let _ = writeln!(&mut out, "- Warnings: {}", warnings_count);
+        if vba_diagnostics.is_empty() {
+            let _ = writeln!(&mut out, "- Diagnostics: none");
+        } else {
+            let _ = writeln!(&mut out);
+            let _ = writeln!(&mut out, "| Module | Line | Severity | Code | Message |");
+            let _ = writeln!(&mut out, "|---|---|---|---|---|");
+            for d in &vba_diagnostics {
+                let _ = writeln!(
+                    &mut out,
+                    "| {} | {} | {} | {} | {} |",
+                    md_escape_table(&d.module),
+                    d.line,
+                    d.severity,
+                    d.code,
+                    md_escape_table(&d.message)
+                );
+            }
+        }
+        let _ = writeln!(&mut out);
     }
 
     if !warnings.is_empty() {
@@ -674,6 +719,7 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::E
     };
     let mut vba_references: Vec<Value> = Vec::new();
     let mut vba_modules: Vec<Value> = Vec::new();
+    let mut vba_sources: Vec<(String, String)> = Vec::new();
     let vba_result = wb.vba_project();
     let has_vba = vba_result.is_some() || vba_meta.is_some();
     if let Some(result) = vba_result {
@@ -688,6 +734,7 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::E
                 }
                 for name in project.get_module_names() {
                     let code = project.get_module(name).unwrap_or_default();
+                    vba_sources.push((name.to_string(), code.clone()));
                     if let Some(meta) = vba_meta.as_ref().and_then(|p| {
                         p.modules
                             .iter()
@@ -790,6 +837,18 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::E
         }));
     }
 
+    let vba_diagnostics: Vec<Value> = vba_lint::analyze_modules(&vba_sources)
+        .into_iter()
+        .map(|d| {
+            json!({
+                "module": d.module,
+                "line": d.line,
+                "severity": d.severity,
+                "code": d.code,
+                "message": d.message,
+            })
+        })
+        .collect();
     let controls: Vec<Value> = form_controls.iter().map(form_control_json).collect();
     let defined_names_json: Vec<Value> = defined_names
         .iter()
@@ -806,6 +865,7 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::E
             "projectName": vba_meta.as_ref().map(|m| m.project_name.clone()),
             "references": vba_references,
             "modules": vba_modules,
+            "diagnostics": vba_diagnostics,
         },
         "formControls": controls,
         "warnings": warnings,

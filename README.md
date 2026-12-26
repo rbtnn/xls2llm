@@ -109,6 +109,7 @@ Option Explicit
 - 名前定義
 - VBA モジュールのソースコード
 - VBA の参照設定、コードページ、プロジェクト名、モジュールメタデータ
+- VBA 静的分析（ブロック対応・プロシージャ重複・ラベル・パラメータ/ローカル変数など）
 - `.xls` のフォームコントロール（`OBJ` レコード: OptionButton / CheckBox など）
   - シート、オブジェクト種別、オブジェクトID、OptionButton の連番、選択状態
 - 取得できなかったシート・VBA・フォームコントロールの警告
@@ -160,6 +161,38 @@ const markdown = core.renderMarkdown(new Uint8Array(buf));
 ```
 
 `msd-document-validator` では、まず `.xls` のラジオボタン読み取りを `readFormControls` に置き換え、既存の `radio_reader.js` はフォールバックとして残しています。
+
+## VBA 静的解析
+
+`VBA` セクションの後に、構文・静的解析結果を出力します。例:
+
+```markdown
+## VBA Static Analysis
+
+- Errors: 1
+- Warnings: 0
+
+| Module | Line | Severity | Code | Message |
+|---|---|---|---|---|
+| Module1 | 10 | error | VBA1001 | If block is not closed |
+```
+
+検出するもの:
+
+- `If` / `End If`、`For` / `Next`、`Do` / `Loop`、`Select` / `End Select`、`With` / `End With` などのブロック対応
+- `Sub` / `Function` / `Property` の `End` 対応、入れ子・重複
+- `If ... Then` の欠落
+- `Else` / `ElseIf` / `Case` のブロック外使用
+- ラベルの重複、`GoTo` 先の未定義
+- `Option Explicit` がある場合の単純な未宣言変数（`Dim` / `Const` / 引数 / 関数戻り値 / 型サフィックスを考慮）
+- 括弧 `()` の対応
+- `#If` / `#Else` / `#End If` の条件分岐をまたいだ重複プロシージャの扱い
+
+制限:
+
+- Excel のオブジェクトモデルや COM 参照を含む完全な型チェックは行いません。
+- `CreateObject` などの遅延バインディングや実行時エラーは判定できません。
+- VBA コンパイラと完全に同一の診断ではありません。
 
 ## テストとサンプル
 

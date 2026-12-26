@@ -1,0 +1,963 @@
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub struct VbaDiagnostic {
+    pub module: String,
+    pub line: usize,
+    pub severity: &'static str,
+    pub code: &'static str,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokKind {
+    Word,
+    Number,
+    Str,
+    Sym,
+}
+
+#[derive(Clone, Debug)]
+struct Token {
+    text: String,
+    kind: TokKind,
+}
+
+impl Token {
+    fn lower(&self) -> String {
+        self.text.to_ascii_lowercase()
+    }
+    fn is_word(&self, s: &str) -> bool {
+        self.kind == TokKind::Word && self.text.eq_ignore_ascii_case(s)
+    }
+    fn is_sym(&self, s: &str) -> bool {
+        self.kind == TokKind::Sym && self.text == s
+    }
+}
+
+fn norm_var(s: &str) -> String {
+    s.trim_end_matches(['$', '%', '&', '!', '#', '@'])
+        .to_ascii_lowercase()
+}
+
+#[derive(Clone, Debug)]
+struct LogicalLine {
+    line: usize,
+    tokens: Vec<Token>,
+    raw: String,
+}
+
+#[derive(Clone, Debug)]
+struct Block {
+    kind: &'static str,
+    line: usize,
+    name: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ProcScope {
+    name: String,
+    locals: HashSet<String>,
+    labels: HashSet<String>,
+    gotos: Vec<(usize, String)>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ModuleScope {
+    option_explicit: bool,
+    vars: HashSet<String>,
+    procedures: HashSet<String>,
+    proc_scopes: Vec<ProcScope>,
+    blocks: Vec<Block>,
+    cond_stack: Vec<usize>,
+    cond_seq: usize,
+    proc_contexts: HashSet<String>,
+}
+
+fn is_ident_start(c: char) -> bool {
+    c == '_' || c.is_alphabetic() || (c as u32) >= 0x80
+}
+
+fn is_ident_continue(c: char) -> bool {
+    c == '_' || c.is_alphanumeric() || (c as u32) >= 0x80
+}
+
+fn tokenize(s: &str) -> Vec<Token> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            let mut t = String::from("\"");
+            i += 1;
+            let mut closed = false;
+            while i < chars.len() {
+                let d = chars[i];
+                if d == '"' {
+                    t.push('"');
+                    if i + 1 < chars.len() && chars[i + 1] == '"' {
+                        t.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                t.push(d);
+                i += 1;
+            }
+            if !closed {
+                t.push('"');
+            }
+            out.push(Token {
+                text: t,
+                kind: TokKind::Str,
+            });
+            continue;
+        }
+        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == '.' {
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                let save = i;
+                i += 1;
+                if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                    i += 1;
+                }
+                let ds = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == ds {
+                    i = save;
+                }
+            }
+            out.push(Token {
+                text: chars[start..i].iter().collect(),
+                kind: TokKind::Number,
+            });
+            continue;
+        }
+        if is_ident_start(c) {
+            let start = i;
+            i += 1;
+            while i < chars.len() && is_ident_continue(chars[i]) {
+                i += 1;
+            }
+            if i < chars.len() && matches!(chars[i], '$' | '%' | '&' | '!' | '#') {
+                i += 1;
+            }
+            out.push(Token {
+                text: chars[start..i].iter().collect(),
+                kind: TokKind::Word,
+            });
+            continue;
+        }
+        let two = if i + 1 < chars.len() {
+            Some((c, chars[i + 1]))
+        } else {
+            None
+        };
+        if let Some(pair) = two {
+            let op = match pair {
+                ('<', '>') => Some("<>"),
+                ('<', '=') => Some("<="),
+                ('>', '=') => Some(">="),
+                (':', '=') => Some(":="),
+                _ => None,
+            };
+            if let Some(op) = op {
+                out.push(Token {
+                    text: op.to_string(),
+                    kind: TokKind::Sym,
+                });
+                i += 2;
+                continue;
+            }
+        }
+        out.push(Token {
+            text: c.to_string(),
+            kind: TokKind::Sym,
+        });
+        i += 1;
+    }
+    out
+}
+
+fn split_comment_and_continuation(raw: &str) -> (String, bool, bool) {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            out.push(c);
+            if c == '"' {
+                if i + 1 < chars.len() && chars[i + 1] == '"' {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '\'' {
+            break;
+        }
+        if (c == 'r' || c == 'R')
+            && i + 3 <= chars.len()
+            && chars[i..i + 3]
+                .iter()
+                .collect::<String>()
+                .eq_ignore_ascii_case("rem")
+        {
+            let before_ok = out.trim_end().is_empty()
+                || out
+                    .trim_end()
+                    .chars()
+                    .last()
+                    .map(|x| x == ':' || x.is_whitespace())
+                    .unwrap_or(true);
+            let after_ok = i + 3 == chars.len() || !is_ident_continue(chars[i + 3]);
+            if before_ok && after_ok {
+                break;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    let unclosed = in_string;
+    let trimmed = out.trim_end();
+    let continued = trimmed.ends_with('_');
+    let code = if continued {
+        trimmed[..trimmed.len() - 1].trim_end().to_string()
+    } else {
+        out
+    };
+    (code, continued, unclosed)
+}
+
+fn logical_lines(
+    code: &str,
+    module: &str,
+    diagnostics: &mut Vec<VbaDiagnostic>,
+) -> Vec<LogicalLine> {
+    let mut result = Vec::new();
+    let mut buf = String::new();
+    let mut start_line = 0usize;
+    for (idx, raw) in code.lines().enumerate() {
+        let line_no = idx + 1;
+        let (content, continued, unclosed) = split_comment_and_continuation(raw);
+        if unclosed {
+            diagnostics.push(VbaDiagnostic {
+                module: module.to_string(),
+                line: line_no,
+                severity: "error",
+                code: "VBA0001",
+                message: "unterminated string literal".to_string(),
+            });
+        }
+        if buf.is_empty() {
+            start_line = line_no;
+            buf.push_str(content.trim_start());
+        } else {
+            buf.push(' ');
+            buf.push_str(content.trim_start());
+        }
+        if continued {
+            continue;
+        }
+        let raw_line = buf.trim().to_string();
+        let tokens = tokenize(&raw_line);
+        result.push(LogicalLine {
+            line: start_line,
+            tokens,
+            raw: raw_line,
+        });
+        buf.clear();
+    }
+    if !buf.trim().is_empty() {
+        let raw_line = buf.trim().to_string();
+        let tokens = tokenize(&raw_line);
+        result.push(LogicalLine {
+            line: start_line,
+            tokens,
+            raw: raw_line,
+        });
+    }
+    result
+}
+
+fn check_parens(line: &LogicalLine, module: &str, diagnostics: &mut Vec<VbaDiagnostic>) {
+    let mut depth = 0i32;
+    for t in &line.tokens {
+        if t.is_sym("(") {
+            depth += 1;
+        } else if t.is_sym(")") {
+            depth -= 1;
+            if depth < 0 {
+                diagnostics.push(VbaDiagnostic {
+                    module: module.to_string(),
+                    line: line.line,
+                    severity: "error",
+                    code: "VBA0002",
+                    message: "unmatched ')'".to_string(),
+                });
+                return;
+            }
+        }
+    }
+    if depth > 0 {
+        diagnostics.push(VbaDiagnostic {
+            module: module.to_string(),
+            line: line.line,
+            severity: "error",
+            code: "VBA0003",
+            message: "unclosed '('".to_string(),
+        });
+    }
+}
+
+fn trim_modifiers<'a>(tokens: &'a [Token]) -> &'a [Token] {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let t = tokens[i].lower();
+        if matches!(
+            t.as_str(),
+            "public" | "private" | "friend" | "static" | "global"
+        ) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    &tokens[i..]
+}
+
+fn parse_proc_header(tokens: &[Token]) -> Option<(&'static str, String, usize)> {
+    let rest = trim_modifiers(tokens);
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.iter().any(|t| t.is_word("declare")) {
+        return None;
+    }
+    let kind = if rest[0].is_word("sub") {
+        "Sub"
+    } else if rest[0].is_word("function") {
+        "Function"
+    } else if rest[0].is_word("property") {
+        "Property"
+    } else {
+        return None;
+    };
+    let mut i = 1usize;
+    if kind == "Property" && i < rest.len() {
+        i += 1; // Get / Let / Set
+    }
+    if i >= rest.len() || rest[i].kind != TokKind::Word {
+        return None;
+    }
+    Some((kind, rest[i].text.clone(), i))
+}
+
+fn parse_params(tokens: &[Token], start: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = start;
+    let mut depth = 0i32;
+    let mut segments: Vec<Vec<Token>> = Vec::new();
+    let mut cur: Vec<Token> = Vec::new();
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t.is_sym("(") {
+            if depth == 0 {
+                i += 1;
+                continue;
+            }
+            depth += 1;
+            cur.push(t.clone());
+        } else if t.is_sym(")") {
+            if depth == 0 {
+                segments.push(cur);
+                break;
+            }
+            depth -= 1;
+            cur.push(t.clone());
+        } else if t.is_sym(",") && depth == 0 {
+            segments.push(cur);
+            cur = Vec::new();
+        } else {
+            cur.push(t.clone());
+        }
+        i += 1;
+    }
+    for seg in segments {
+        let seg: Vec<Token> = seg
+            .into_iter()
+            .filter(|t| !t.is_sym("(") && !t.is_sym(")"))
+            .collect();
+        let mut name = None;
+        for t in seg {
+            if t.kind != TokKind::Word {
+                continue;
+            }
+            let l = t.lower();
+            if matches!(
+                l.as_str(),
+                "byval" | "byref" | "optional" | "paramarray" | "as" | "new"
+            ) {
+                continue;
+            }
+            name = Some(t.text);
+            break;
+        }
+        if let Some(n) = name {
+            out.push(norm_var(&n));
+        }
+    }
+    out
+}
+
+fn declaration_names(tokens: &[Token], start: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut expected = true;
+    let mut i = start;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t.is_sym(",") {
+            expected = true;
+            i += 1;
+            continue;
+        }
+        if t.is_sym("=") {
+            expected = false;
+            i += 1;
+            continue;
+        }
+        if t.kind == TokKind::Word {
+            let l = t.lower();
+            if matches!(
+                l.as_str(),
+                "preserve" | "withevents" | "as" | "new" | "long" | "string" | "variant"
+            ) {
+                i += 1;
+                continue;
+            }
+            if expected {
+                out.push(norm_var(&t.text));
+                expected = false;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn ensure_block_end(
+    m: &mut ModuleScope,
+    kind: &'static str,
+    line: usize,
+    module: &str,
+    diagnostics: &mut Vec<VbaDiagnostic>,
+) {
+    if let Some(last) = m.blocks.last() {
+        if last.kind == kind {
+            m.blocks.pop();
+            return;
+        }
+    }
+    diagnostics.push(VbaDiagnostic {
+        module: module.to_string(),
+        line,
+        severity: "error",
+        code: "VBA1001",
+        message: format!(
+            "unexpected End {} (open block: {})",
+            kind,
+            m.blocks.last().map(|b| b.kind).unwrap_or("none")
+        ),
+    });
+}
+
+fn pop_block(
+    m: &mut ModuleScope,
+    kind: &'static str,
+    line: usize,
+    module: &str,
+    diagnostics: &mut Vec<VbaDiagnostic>,
+) {
+    match m.blocks.last() {
+        Some(b) if b.kind == kind => {
+            m.blocks.pop();
+        }
+        _ => diagnostics.push(VbaDiagnostic {
+            module: module.to_string(),
+            line,
+            severity: "error",
+            code: "VBA1001",
+            message: format!(
+                "{} does not match open block {}",
+                kind,
+                m.blocks.last().map(|b| b.kind).unwrap_or("none")
+            ),
+        }),
+    }
+}
+
+fn current_proc_mut(m: &mut ModuleScope) -> Option<&mut ProcScope> {
+    if m.blocks
+        .iter()
+        .rev()
+        .any(|b| matches!(b.kind, "Sub" | "Function" | "Property"))
+    {
+        m.proc_scopes.last_mut()
+    } else {
+        None
+    }
+}
+
+fn add_local(m: &mut ModuleScope, name: &str) {
+    let n = norm_var(name);
+    if let Some(p) = current_proc_mut(m) {
+        p.locals.insert(n);
+    } else {
+        m.vars.insert(n);
+    }
+}
+
+fn is_declaration_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "dim" | "private" | "public" | "global" | "static" | "const" | "redim" | "withevents"
+    )
+}
+
+fn analyze_module(module: &str, code: &str, diagnostics: &mut Vec<VbaDiagnostic>) {
+    let lines = logical_lines(code, module, diagnostics);
+    let mut m = ModuleScope::default();
+    let mut module_proc_lines = HashMap::new();
+
+    for line in &lines {
+        let raw = line.raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.starts_with('#') {
+            let l = raw.to_ascii_lowercase();
+            if l.starts_with("#if") {
+                m.cond_seq += 1;
+                m.cond_stack.push(m.cond_seq);
+            } else if l.starts_with("#else") {
+                if let Some(last) = m.cond_stack.last_mut() {
+                    m.cond_seq += 1;
+                    *last = m.cond_seq;
+                }
+            } else if l.starts_with("#end if") || l == "#endif" {
+                m.cond_stack.pop();
+            }
+            continue;
+        }
+        if line.tokens.is_empty() {
+            continue;
+        }
+        check_parens(line, module, diagnostics);
+        if line.tokens[0].is_word("attribute") || line.tokens[0].is_word("rem") {
+            continue;
+        }
+
+        // Labels: Name:
+        if line.tokens.len() >= 2
+            && line.tokens[0].kind == TokKind::Word
+            && line.tokens[1].is_sym(":")
+        {
+            let label = norm_var(&line.tokens[0].text);
+            if let Some(p) = current_proc_mut(&mut m) {
+                if !p.labels.insert(label.clone()) {
+                    diagnostics.push(VbaDiagnostic {
+                        module: module.to_string(),
+                        line: line.line,
+                        severity: "error",
+                        code: "VBA1004",
+                        message: format!("duplicate label: {}", line.tokens[0].text),
+                    });
+                }
+            }
+            continue;
+        }
+
+        if line.tokens[0].is_word("option")
+            && line.tokens.len() >= 2
+            && line.tokens[1].is_word("explicit")
+        {
+            if m.proc_scopes.is_empty() {
+                m.option_explicit = true;
+            }
+            continue;
+        }
+
+        // API declarations
+        if line.tokens.iter().any(|t| t.is_word("declare")) {
+            if let Some(idx) = line
+                .tokens
+                .iter()
+                .position(|t| t.is_word("sub") || t.is_word("function"))
+            {
+                if idx + 1 < line.tokens.len() {
+                    let name = norm_var(&line.tokens[idx + 1].text);
+                    m.vars.insert(name.clone());
+                    m.procedures.insert(name);
+                }
+            }
+            continue;
+        }
+
+        if let Some((kind, name, name_idx)) = parse_proc_header(&line.tokens) {
+            let key = norm_var(&name);
+            let ctx = m
+                .cond_stack
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(".");
+            let proc_key = format!("{}|{}", key, ctx);
+            m.procedures.insert(key.clone());
+            if !m.proc_contexts.insert(proc_key) {
+                diagnostics.push(VbaDiagnostic {
+                    module: module.to_string(),
+                    line: line.line,
+                    severity: "error",
+                    code: "VBA1003",
+                    message: format!("duplicate procedure: {}", name),
+                });
+            }
+            if !m.proc_scopes.is_empty() {
+                diagnostics.push(VbaDiagnostic {
+                    module: module.to_string(),
+                    line: line.line,
+                    severity: "error",
+                    code: "VBA1002",
+                    message: format!(
+                        "nested procedure: {} inside {}",
+                        name,
+                        m.proc_scopes.last().unwrap().name
+                    ),
+                });
+            }
+            let mut scope = ProcScope {
+                name: name.clone(),
+                locals: HashSet::new(),
+                labels: HashSet::new(),
+                gotos: Vec::new(),
+            };
+            for p in parse_params(&line.tokens, name_idx + 1) {
+                scope.locals.insert(p.to_ascii_lowercase());
+            }
+            if kind == "Function" {
+                scope.locals.insert(key.clone());
+            }
+            m.proc_scopes.push(scope);
+            m.blocks.push(Block {
+                kind,
+                line: line.line,
+                name: Some(name.clone()),
+            });
+            module_proc_lines.insert(key, line.line);
+            continue;
+        }
+
+        let first = line.tokens[0].lower();
+        if first == "end" {
+            if line.tokens.len() >= 2 {
+                let what = line.tokens[1].lower();
+                let kind = match what.as_str() {
+                    "sub" => Some("Sub"),
+                    "function" => Some("Function"),
+                    "property" => Some("Property"),
+                    "if" => Some("If"),
+                    "with" => Some("With"),
+                    "select" => Some("Select"),
+                    "type" => Some("Type"),
+                    "enum" => Some("Enum"),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    ensure_block_end(&mut m, kind, line.line, module, diagnostics);
+                    if matches!(kind, "Sub" | "Function" | "Property") {
+                        if m.proc_scopes.len() > 1 || !m.proc_scopes.is_empty() {
+                            m.proc_scopes.pop();
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if first == "elseif" || first == "else" {
+            if !matches!(m.blocks.last(), Some(b) if b.kind == "If") {
+                diagnostics.push(VbaDiagnostic {
+                    module: module.to_string(),
+                    line: line.line,
+                    severity: "error",
+                    code: "VBA1001",
+                    message: format!("{} outside If block", line.tokens[0].text),
+                });
+            }
+            continue;
+        }
+        if first == "case" {
+            if !matches!(m.blocks.last(), Some(b) if b.kind == "Select") {
+                diagnostics.push(VbaDiagnostic {
+                    module: module.to_string(),
+                    line: line.line,
+                    severity: "error",
+                    code: "VBA1001",
+                    message: "Case outside Select Case".to_string(),
+                });
+            }
+            continue;
+        }
+        if first == "next" {
+            pop_block(&mut m, "For", line.line, module, diagnostics);
+            continue;
+        }
+        if first == "loop" {
+            pop_block(&mut m, "Do", line.line, module, diagnostics);
+            continue;
+        }
+        if first == "wend" {
+            pop_block(&mut m, "While", line.line, module, diagnostics);
+            continue;
+        }
+        if first == "if" {
+            let then_pos = line.tokens.iter().position(|t| t.is_word("then"));
+            if then_pos.is_none() {
+                diagnostics.push(VbaDiagnostic {
+                    module: module.to_string(),
+                    line: line.line,
+                    severity: "error",
+                    code: "VBA1008",
+                    message: "If without Then".to_string(),
+                });
+                continue;
+            }
+            let then_pos = then_pos.unwrap();
+            let has_after = line.tokens[then_pos + 1..].iter().any(|t| !t.is_sym(":"));
+            if !has_after {
+                m.blocks.push(Block {
+                    kind: "If",
+                    line: line.line,
+                    name: None,
+                });
+            }
+            continue;
+        }
+        if first == "for" {
+            m.blocks.push(Block {
+                kind: "For",
+                line: line.line,
+                name: None,
+            });
+            continue;
+        }
+        if first == "do" {
+            m.blocks.push(Block {
+                kind: "Do",
+                line: line.line,
+                name: None,
+            });
+            continue;
+        }
+        if first == "select" {
+            m.blocks.push(Block {
+                kind: "Select",
+                line: line.line,
+                name: None,
+            });
+            continue;
+        }
+        if first == "with" {
+            m.blocks.push(Block {
+                kind: "With",
+                line: line.line,
+                name: None,
+            });
+            continue;
+        }
+        if first == "while" {
+            m.blocks.push(Block {
+                kind: "While",
+                line: line.line,
+                name: None,
+            });
+            continue;
+        }
+        if first == "type" || first == "enum" {
+            let kind = if first == "type" { "Type" } else { "Enum" };
+            m.blocks.push(Block {
+                kind,
+                line: line.line,
+                name: None,
+            });
+            if line.tokens.len() >= 2 {
+                m.vars.insert(norm_var(&line.tokens[1].text));
+            }
+            continue;
+        }
+
+        // Declarations
+        let decl_idx = line
+            .tokens
+            .iter()
+            .position(|t| t.kind == TokKind::Word && is_declaration_keyword(&t.lower()));
+        if let Some(di) = decl_idx {
+            // Ignore declaration keywords that are not at statement start unless a label was skipped.
+            if di == 0 {
+                let names = declaration_names(&line.tokens, di + 1);
+                for n in names {
+                    add_local(&mut m, &n);
+                }
+                continue;
+            }
+        }
+
+        // Procedure return/name assignment and Undeclared simple assignments (warning)
+        if m.option_explicit {
+            let mut start = 0usize;
+            if line.tokens[0].is_word("set") || line.tokens[0].is_word("let") {
+                start = 1;
+            }
+            if start + 1 < line.tokens.len()
+                && line.tokens[start].kind == TokKind::Word
+                && line.tokens[start + 1].is_sym("=")
+            {
+                let name = norm_var(&line.tokens[start].text);
+                let known = m.vars.contains(&name)
+                    || m.procedures.contains(&name)
+                    || m.proc_scopes
+                        .last()
+                        .map(|p| p.locals.contains(&name))
+                        .unwrap_or(false)
+                    || m.proc_scopes
+                        .last()
+                        .map(|p| p.name.eq_ignore_ascii_case(&name))
+                        .unwrap_or(false);
+                if !known {
+                    diagnostics.push(VbaDiagnostic {
+                        module: module.to_string(),
+                        line: line.line,
+                        severity: "warning",
+                        code: "VBA1007",
+                        message: format!(
+                            "variable '{}' is not declared (Option Explicit)",
+                            line.tokens[start].text
+                        ),
+                    });
+                }
+            }
+        }
+
+        // GoTo / GoSub target collection
+        for i in 0..line.tokens.len() {
+            if line.tokens[i].is_word("goto") || line.tokens[i].is_word("gosub") {
+                if i + 1 < line.tokens.len() && line.tokens[i + 1].kind == TokKind::Word {
+                    if let Some(p) = current_proc_mut(&mut m) {
+                        p.gotos
+                            .push((line.line, line.tokens[i + 1].text.to_ascii_lowercase()));
+                    }
+                }
+            }
+        }
+    }
+
+    // End-of-file block checks
+    for b in m.blocks.iter().rev() {
+        let label = match &b.name {
+            Some(n) => format!("{} {} block is not closed", b.kind, n),
+            None => format!("{} block is not closed", b.kind),
+        };
+        diagnostics.push(VbaDiagnostic {
+            module: module.to_string(),
+            line: b.line,
+            severity: "error",
+            code: "VBA1001",
+            message: label,
+        });
+    }
+    for p in &m.proc_scopes {
+        for (line, target) in &p.gotos {
+            if !p.labels.contains(target) {
+                diagnostics.push(VbaDiagnostic {
+                    module: module.to_string(),
+                    line: *line,
+                    severity: "error",
+                    code: "VBA1005",
+                    message: format!("unknown GoTo label: {}", target),
+                });
+            }
+        }
+    }
+}
+
+pub fn analyze_modules(modules: &[(String, String)]) -> Vec<VbaDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for (name, code) in modules {
+        analyze_module(name, code, &mut diagnostics);
+    }
+    diagnostics
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_missing_end_if() {
+        let d = analyze_modules(&[(
+            "Module1".to_string(),
+            "Option Explicit\nSub Test()\n  If True Then\n    Debug.Print 1\nEnd Sub\n".to_string(),
+        )]);
+        assert!(d.iter().any(|x| x.code == "VBA1001"));
+    }
+
+    #[test]
+    fn accepts_valid_blocks() {
+        let d = analyze_modules(&[(
+            "Module1".to_string(),
+            "Option Explicit\nSub Test()\n Dim i As Long\n If True Then\n  For i = 1 To 3\n   Debug.Print i\n  Next i\n End If\nEnd Sub\n".to_string(),
+        )]);
+        assert!(d.is_empty(), "{:?}", d);
+    }
+
+    #[test]
+    fn detects_duplicate_procedure_and_label() {
+        let d = analyze_modules(&[(
+            "Module1".to_string(),
+            "Sub A()\nLabel1:\nGoTo Label1\nEnd Sub\nSub A()\nEnd Sub\n".to_string(),
+        )]);
+        assert!(d.iter().any(|x| x.code == "VBA1003"));
+    }
+}
