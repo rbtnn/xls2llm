@@ -38,8 +38,8 @@ foreach ($file in $Files) {
     Write-Host "=== $file ==="
 
     $tools = @(
-        @{ Name = "C#";   Exe = ".\xq.exe";    Args = "cells `"$file`" --json" },
-        @{ Name = "Rust"; Exe = ".\xq-rs.exe"; Args = "cells `"$file`" --json" }
+        @{ Name = "C#";   Exe = ".\xls2llm.exe";    Args = "cells `"$file`" --json" },
+        @{ Name = "Rust"; Exe = ".\xls2llm-rs.exe"; Args = "cells `"$file`" --json" }
     )
 
     foreach ($tool in $tools) {

@@ -16,7 +16,7 @@ dist/
 TestResults/
 *.trx
 *.pdb
-xq.exe
+xls2llm.exe
 tests/EvalTests.exe
 tests/out.txt
 tests/err.txt

@@ -1,4 +1,4 @@
-# xq-rs — Rust reimplementation of xq
+# xls2llm-rs — Rust reimplementation of xls2llm
 
 A small CLI that reads `.xlsx` / `.xlsm` / `.xlsb` / `.xls` and emits JSON/NDJSON
 for `jq`. It uses [`calamine`](https://crates.io/crates/calamine) for parsing and
@@ -12,7 +12,7 @@ Native (Windows / Linux / macOS):
 cargo build --release
 ```
 
-Windows cross-build from Alpine (what was used for the checked-in `xq-rs.exe`):
+Windows cross-build from Alpine (what was used for the checked-in `xls2llm-rs.exe`):
 
 ```bash
 apk add mingw-w64-gcc
@@ -21,27 +21,27 @@ cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 The resulting binary is
-`target/x86_64-pc-windows-gnu/release/xq-rs.exe` (or `target/release/xq-rs`).
+`target/x86_64-pc-windows-gnu/release/xls2llm-rs.exe` (or `target/release/xls2llm-rs`).
 
 ## Usage
 
 ```text
-xq-rs sheets <file>
-xq-rs cells  <file> [--sheet NAME] [--range A1:C10|NAME] [--json] [--formulas] [--all] [--text] [--limit N]
-xq-rs names  <file> [--json]
-xq-rs vba    <file> [--json]
-xq-rs info   <file>
+xls2llm-rs sheets <file>
+xls2llm-rs cells  <file> [--sheet NAME] [--range A1:C10|NAME] [--json] [--formulas] [--all] [--text] [--limit N]
+xls2llm-rs names  <file> [--json]
+xls2llm-rs vba    <file> [--json]
+xls2llm-rs info   <file>
 ```
 
 Examples:
 
 ```bash
-xq-rs cells book.xlsx --formulas --json
-xq-rs cells book.xlsb --range A1:C10 --json
-xq-rs cells book.xls  --sheet Sheet1 --text
-xq-rs names book.xlsx --json
-xq-rs vba   book.xlsm --json
-xq-rs info  book.xls
+xls2llm-rs cells book.xlsx --formulas --json
+xls2llm-rs cells book.xlsb --range A1:C10 --json
+xls2llm-rs cells book.xls  --sheet Sheet1 --text
+xls2llm-rs names book.xlsx --json
+xls2llm-rs vba   book.xlsm --json
+xls2llm-rs info  book.xls
 ```
 
 ## Differences from the C# version
@@ -62,5 +62,5 @@ xq-rs info  book.xls
 
 ## Benchmark
 
-`../bench.ps1` compares this binary with the C# `xq.exe` and an Excel COM reader.
+`../bench.ps1` compares this binary with the C# `xls2llm.exe` and an Excel COM reader.
 See the top-level `README.md` for results.

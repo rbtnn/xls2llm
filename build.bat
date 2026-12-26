@@ -11,7 +11,7 @@ if %errorlevel% neq 0 (
 )
 
 echo build: dotnet publish -c Release -r win-x64
-dotnet publish "%~dp0xq.csproj" -c Release -r win-x64 ^
+dotnet publish "%~dp0xls2llm.csproj" -c Release -r win-x64 ^
     --self-contained -p:PublishSingleFile=true -o "%~dp0dist"
 if errorlevel 1 (
     echo.
@@ -19,10 +19,10 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if exist "%~dp0dist\xq.exe" (
-    copy /y "%~dp0dist\xq.exe" "%~dp0xq.exe" >nul
+if exist "%~dp0dist\xls2llm.exe" (
+    copy /y "%~dp0dist\xls2llm.exe" "%~dp0xls2llm.exe" >nul
 )
 
 echo.
-echo built: xq.exe
+echo built: xls2llm.exe
 endlocal

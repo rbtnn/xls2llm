@@ -3,16 +3,16 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
-    <AssemblyName>xq</AssemblyName>
-    <RootNamespace>Xq</RootNamespace>
+    <AssemblyName>xls2llm</AssemblyName>
+    <RootNamespace>Xls2Llm</RootNamespace>
     <LangVersion>latest</LangVersion>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <ImplicitUsings>disable</ImplicitUsings>
     <Nullable>disable</Nullable>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <Version>0.1.5</Version>
+    <Version>0.1.6</Version>
     <Authors>rbtnn</Authors>
-    <Description>xq - xlsx/xlsm/xlsb/xls CLI</Description>
+    <Description>xls2llm - xlsx/xlsm/xlsb/xls CLI</Description>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
   </PropertyGroup>
 
@@ -22,7 +22,7 @@
 
   <ItemGroup>
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
-      <_Parameter1>xq-tests</_Parameter1>
+      <_Parameter1>xls2llm-tests</_Parameter1>
     </AssemblyAttribute>
   </ItemGroup>
 

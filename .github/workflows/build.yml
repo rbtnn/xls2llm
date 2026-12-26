@@ -32,13 +32,13 @@ jobs:
           dotnet-version: ${{ env.DOTNET_VERSION }}
 
       - name: Restore
-        run: dotnet restore tests/xq-tests.csproj
+        run: dotnet restore tests/xls2llm-tests.csproj
 
       - name: Check formatting
-        run: dotnet format xq.csproj --verify-no-changes --verbosity diagnostic
+        run: dotnet format xls2llm.csproj --verify-no-changes --verbosity diagnostic
 
       - name: Test
-        run: dotnet test tests/xq-tests.csproj -c Release --no-restore
+        run: dotnet test tests/xls2llm-tests.csproj -c Release --no-restore
              --logger "trx;LogFileName=results.trx"
              --results-directory TestResults
 
@@ -65,7 +65,7 @@ jobs:
 
       - name: Publish
         run: >
-          dotnet publish xq.csproj
+          dotnet publish xls2llm.csproj
           -c Release
           -r win-x64
           --self-contained
@@ -76,13 +76,13 @@ jobs:
         shell: bash
         run: |
           cd dist
-          zip -q ../xq-win-x64.zip xq.exe
+          zip -q ../xls2llm-win-x64.zip xls2llm.exe
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xq-win-x64
-          path: xq-win-x64.zip
+          name: xls2llm-win-x64
+          path: xls2llm-win-x64.zip
           if-no-files-found: error
 
   release:

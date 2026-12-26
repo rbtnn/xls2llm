@@ -8,7 +8,7 @@ use std::process::exit;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: xq-rs <sheets|cells|names|vba|info> <file> [options]");
+        eprintln!("usage: xls2llm-rs <sheets|cells|names|vba|info> <file> [options]");
         exit(2);
     }
     let cmd = args[1].as_str();
@@ -33,7 +33,7 @@ fn main() {
     };
 
     if let Err(e) = result {
-        eprintln!("xq-rs: {}", e);
+        eprintln!("xls2llm-rs: {}", e);
         exit(1);
     }
 }

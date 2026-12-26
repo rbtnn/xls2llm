@@ -1,5 +1,5 @@
 [package]
-name = "xq-rs"
+name = "xls2llm-rs"
 version = "0.1.0"
 edition = "2021"
 

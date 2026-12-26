@@ -8,7 +8,7 @@ class LimitReachedException : Exception { }
 
 class Program
 {
-    const string VERSION = "xq 0.1.5";
+    const string VERSION = "xls2llm 0.1.6";
 
     static int Main(string[] args)
     {
@@ -136,7 +136,7 @@ class Program
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine("xq: " + ex.Message);
+            Console.Error.WriteLine("xls2llm: " + ex.Message);
             return 1;
         }
     }
@@ -459,7 +459,7 @@ class Program
             }
             catch (EvalParseException ex)
             {
-                Console.Error.WriteLine("xq: " + ex.Message);
+                Console.Error.WriteLine("xls2llm: " + ex.Message);
                 return 2;
             }
 
@@ -729,7 +729,7 @@ class Program
     static void Usage()
     {
         Console.Error.WriteLine(VERSION);
-        Console.Error.WriteLine("usage: xq <command> <file.xlsx|file.xlsm|file.xlsb|file.xls> [options]");
+        Console.Error.WriteLine("usage: xls2llm <command> <file.xlsx|file.xlsm|file.xlsb|file.xls> [options]");
         Console.Error.WriteLine();
         Console.Error.WriteLine("  sheets <file>                 sheet names as a JSON array");
         Console.Error.WriteLine("  cells  <file>                 cells as NDJSON (one object per cell)");
@@ -742,7 +742,7 @@ class Program
         Console.Error.WriteLine("         --csv                  CSV grid of display text (requires --sheet)");
         Console.Error.WriteLine("         --limit N              stop after N emitted cells");
         Console.Error.WriteLine("  eval   <file> -e EXPR        evaluate an Excel expression (e.g. -e \"=A1+B1\")");
-        Console.Error.WriteLine("  <file> -e EXPR               same as eval (xq book.xlsx -e \"=A1\")");
+        Console.Error.WriteLine("  <file> -e EXPR               same as eval (xls2llm book.xlsx -e \"=A1\")");
         Console.Error.WriteLine("  names  <file>                 defined names (named ranges) as NDJSON");
         Console.Error.WriteLine("         --name NAME            exact name");
         Console.Error.WriteLine("         --grep TEXT            substring in name / ref / comment");
@@ -752,7 +752,7 @@ class Program
         Console.Error.WriteLine("  info   <file>                 sheets, dimensions, VBA summary");
         Console.Error.WriteLine();
         Console.Error.WriteLine("examples:");
-        Console.Error.WriteLine("  xq cells book.xlsx --range A1:C10 | jq -c 'select(.v==\"りんご\")'");
-        Console.Error.WriteLine("  xq vba book.xlsm | jq -r '.modules[].code'");
+        Console.Error.WriteLine("  xls2llm cells book.xlsx --range A1:C10 | jq -c 'select(.v==\"りんご\")'");
+        Console.Error.WriteLine("  xls2llm vba book.xlsm | jq -r '.modules[].code'");
     }
 }

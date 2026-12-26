@@ -6,7 +6,7 @@ Set-Location $root
 $failures = 0
 
 # xUnit tests (primary test suite).
-dotnet test tests\xq-tests.csproj -c Release
+dotnet test tests\xls2llm-tests.csproj -c Release
 if ($LASTEXITCODE -ne 0) {
     $failures++
     Write-Host "dotnet test FAILED"
@@ -14,8 +14,8 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "dotnet test PASSED"
 }
 
-# CLI smoke tests need the published xq.exe.
-if (!(Test-Path (Join-Path $root "xq.exe"))) {
+# CLI smoke tests need the published xls2llm.exe.
+if (!(Test-Path (Join-Path $root "xls2llm.exe"))) {
     cmd /c build.bat
     if ($LASTEXITCODE -ne 0) {
         Write-Host "build FAILED"
@@ -23,12 +23,12 @@ if (!(Test-Path (Join-Path $root "xq.exe"))) {
     }
 }
 
-function Invoke-Xq([string]$rawArgs) {
+function Invoke-Xls2Llm([string]$rawArgs) {
     $outFile = Join-Path $PSScriptRoot "out.txt"
     $errFile = Join-Path $PSScriptRoot "err.txt"
     Remove-Item $outFile, $errFile -ErrorAction SilentlyContinue
 
-    $p = Start-Process -FilePath (Join-Path $root "xq.exe") `
+    $p = Start-Process -FilePath (Join-Path $root "xls2llm.exe") `
         -ArgumentList $rawArgs -Wait -NoNewWindow -PassThru `
         -RedirectStandardOutput $outFile -RedirectStandardError $errFile
 
@@ -49,7 +49,7 @@ function Invoke-Xq([string]$rawArgs) {
 
 function Check-Cli([string]$file, [string]$expr, [string]$expected) {
     $escaped = $expr.Replace('"', '\"')
-    $r = Invoke-Xq ($file + ' -e "' + $escaped + '"')
+    $r = Invoke-Xls2Llm ($file + ' -e "' + $escaped + '"')
     if ($r.Code -ne 0 -or $r.Out -ne $expected) {
         $script:failures++
         Write-Host ("CLI FAIL: {0} -e {1} -> [{2}] code={3} expected [{4}]" -f $file, $expr, $r.Out, $r.Code, $expected)
@@ -111,7 +111,7 @@ foreach ($c in $cliCases) {
     Check-Cli $c.File $c.Expr $c.Expected
 }
 
-$r = Invoke-Xq 'tests\fixtures\eval.xlsx --json -e "=A1"'
+$r = Invoke-Xls2Llm 'tests\fixtures\eval.xlsx --json -e "=A1"'
 if ($r.Code -eq 0) {
     try {
         $obj = $r.Out | ConvertFrom-Json
@@ -130,7 +130,7 @@ if ($r.Code -eq 0) {
     Write-Host ("JSON FAIL: exit={0} err={1}" -f $r.Code, $r.Err)
 }
 
-$r = Invoke-Xq 'cells tests\fixtures\types.xlsx --text --json'
+$r = Invoke-Xls2Llm 'cells tests\fixtures\types.xlsx --text --json'
 if ($r.Code -eq 0) {
     try {
         $arr = $r.Out | ConvertFrom-Json
@@ -162,7 +162,7 @@ line2"
 02
 '@
 $csvExpected = $csvExpected.Replace("`r`n", "`n").Trim()
-$r = Invoke-Xq 'cells tests\fixtures\csv.xlsx --sheet CSV --csv'
+$r = Invoke-Xls2Llm 'cells tests\fixtures\csv.xlsx --sheet CSV --csv'
 $csvActual = $r.Out.Replace("`r`n", "`n").Trim()
 if ($r.Code -ne 0 -or $csvActual -ne $csvExpected) {
     $failures++
@@ -177,7 +177,7 @@ A2,,C2
 ,B3,
 '@
 $gridExpected = $gridExpected.Replace("`r`n", "`n").Trim()
-$r = Invoke-Xq 'cells tests\fixtures\grid.xlsx --sheet Grid --csv'
+$r = Invoke-Xls2Llm 'cells tests\fixtures\grid.xlsx --sheet Grid --csv'
 $gridActual = $r.Out.Replace("`r`n", "`n").Trim()
 if ($r.Code -ne 0 -or $gridActual -ne $gridExpected) {
     $failures++
@@ -186,7 +186,7 @@ if ($r.Code -ne 0 -or $gridActual -ne $gridExpected) {
     Write-Host "GRID OK:   rows/columns with blanks"
 }
 
-$r = Invoke-Xq 'cells tests\fixtures\csv.xlsx --csv'
+$r = Invoke-Xls2Llm 'cells tests\fixtures\csv.xlsx --csv'
 if ($r.Code -ne 2) {
     $failures++
     Write-Host ("CSV SHEET FAIL: exit={0} expected 2" -f $r.Code)
@@ -194,7 +194,7 @@ if ($r.Code -ne 2) {
     Write-Host "CSV SHEET OK: exit=2"
 }
 
-$r = Invoke-Xq 'cells tests\fixtures\csv.xlsx --sheet CSV --csv --json'
+$r = Invoke-Xls2Llm 'cells tests\fixtures\csv.xlsx --sheet CSV --csv --json'
 if ($r.Code -ne 2) {
     $failures++
     Write-Host ("CSV/JSON FAIL: exit={0} expected 2" -f $r.Code)
@@ -202,7 +202,7 @@ if ($r.Code -ne 2) {
     Write-Host "CSV/JSON OK: exit=2"
 }
 
-$r = Invoke-Xq 'tests\fixtures\eval.xlsx -e "=A1+"'
+$r = Invoke-Xls2Llm 'tests\fixtures\eval.xlsx -e "=A1+"'
 if ($r.Code -ne 2) {
     $failures++
     Write-Host ("PARSE FAIL: exit={0} expected 2" -f $r.Code)
@@ -210,7 +210,7 @@ if ($r.Code -ne 2) {
     Write-Host "PARSE OK: exit=2"
 }
 
-$r = Invoke-Xq 'tests\fixtures\eval.xlsx --sheet Other -e "=A1"'
+$r = Invoke-Xls2Llm 'tests\fixtures\eval.xlsx --sheet Other -e "=A1"'
 if ($r.Code -ne 0 -or $r.Out -ne "10") {
     $failures++
     Write-Host ("SHEET FAIL: [{0}] code={1}" -f $r.Out, $r.Code)

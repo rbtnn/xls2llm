@@ -3,7 +3,7 @@ using System.IO;
 using System.Text;
 using Xunit;
 
-public class XqTests
+public class Xls2LlmTests
 {
     static string Fixture(string name)
     {

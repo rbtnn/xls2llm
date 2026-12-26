@@ -5,12 +5,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>disable</Nullable>
     <IsPackable>false</IsPackable>
-    <AssemblyName>xq-tests</AssemblyName>
+    <AssemblyName>xls2llm-tests</AssemblyName>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="XqTests.cs" />
+    <Compile Include="Xls2LlmTests.cs" />
     <None Include="fixtures/**" CopyToOutputDirectory="PreserveNewest"
           Link="fixtures/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
@@ -22,7 +22,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\xq.csproj" />
+    <ProjectReference Include="..\xls2llm.csproj" />
   </ItemGroup>
 
   <ItemGroup>

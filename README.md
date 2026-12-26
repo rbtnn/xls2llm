@@ -1,14 +1,14 @@
-# xq — xlsx / xlsm / xlsb / xls を jq に流すための C# / .NET 10 CLI
+# xls2llm — xlsx / xlsm / xlsb / xls を jq に流すための C# / .NET 10 CLI
 
-`xq` は **.xlsx / .xlsm / .xlsb / .xls のセル・数式・名前定義・VBA を JSON で出力する単体実行ファイル**です。
+`xls2llm` は **.xlsx / .xlsm / .xlsb / .xls のセル・数式・名前定義・VBA を JSON で出力する単体実行ファイル**です。
 Excel も COM も使わず、ZIP + XML + BIFF + OLE を直接読むので高速です。
 
 構成:
 
 ```
-xq/
+xls2llm/
 ├── src/          C# ソース
-├── xq.csproj     .NET 10 プロジェクト
+├── xls2llm.csproj     .NET 10 プロジェクト
 ├── tests/        xUnit テスト + CLI スモークテスト
 ├── build.bat     dotnet publish でビルド
 ├── rust/         Rust 再実装（calamine 使用）
@@ -21,14 +21,14 @@ xq/
 - **C# 5 互換のコード**を **.NET 10 SDK** でビルド
 - `dotnet build` / `dotnet format` / `dotnet test` で開発
 - 出力は **NDJSON / JSON** → 絞り込みは `jq` に任せる（jq を再発明しない）
-- `build.bat` は `dotnet publish` で単一ファイル `xq.exe` を生成
+- `build.bat` は `dotnet publish` で単一ファイル `xls2llm.exe` を生成
 
 ## ビルド（.NET 10）
 
 ```bash
-dotnet build xq.csproj -c Release
-dotnet format xq.csproj
-dotnet test tests/xq-tests.csproj
+dotnet build xls2llm.csproj -c Release
+dotnet format xls2llm.csproj
+dotnet test tests/xls2llm-tests.csproj
 ```
 
 Windows で単一ファイルを作る場合:
@@ -38,59 +38,59 @@ build.bat
 ```
 
 `build.bat` は `dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true` を実行し、
-`dist\xq.exe` をルートの `xq.exe` にコピーします。
+`dist\xls2llm.exe` をルートの `xls2llm.exe` にコピーします。
 
 CI では `.github/workflows/build.yml` が **build / format / test** を実行します。
 
 ## 使い方
 
 ```bat
-xq sheets book.xlsx
+xls2llm sheets book.xlsx
 :: ["Sheet1","Sheet2"]
 
-xq cells book.xlsx
+xls2llm cells book.xlsx
 :: {"sheet":"Sheet1","ref":"A1","r":1,"c":1,"v":"商品名","t":"s"}
 :: {"sheet":"Sheet1","ref":"B2","r":2,"c":2,"v":10,"t":"n"}
 :: ...
 
-xq cells book.xlsx --sheet Sheet1 --range A1:C10 --json
+xls2llm cells book.xlsx --sheet Sheet1 --range A1:C10 --json
 :: [ {...}, {...} ]   ← JSON 配列で欲しいとき
 
-xq cells book.xlsx --formulas        :: 数式セルに "f" を付ける
-xq cells book.xlsx --all             :: 空セルも "v":null で出す
-xq cells book.xlsx --text            :: Excel の表示文字列を "text" に付ける
-xq cells book.xlsx --limit 100       :: 出力するセル数を 100 件で打ち切る
-xq cells book.xlsx --sheet Sheet1 --csv :: CSV グリッド（sheet 指定必須）
+xls2llm cells book.xlsx --formulas        :: 数式セルに "f" を付ける
+xls2llm cells book.xlsx --all             :: 空セルも "v":null で出す
+xls2llm cells book.xlsx --text            :: Excel の表示文字列を "text" に付ける
+xls2llm cells book.xlsx --limit 100       :: 出力するセル数を 100 件で打ち切る
+xls2llm cells book.xlsx --sheet Sheet1 --csv :: CSV グリッド（sheet 指定必須）
 
-xq names book.xlsx                   :: 名前定義（NDJSON）
-xq names book.xlsx --name 売上       :: 名前で完全一致
-xq names book.xlsx --grep 売         :: 名前 / 参照 / コメントの部分一致
-xq names book.xlsx --sheet Sheet2    :: そのシートのローカル名＋ブック全体の名前
-xq names book.xlsx --json            :: JSON 配列
+xls2llm names book.xlsx                   :: 名前定義（NDJSON）
+xls2llm names book.xlsx --name 売上       :: 名前で完全一致
+xls2llm names book.xlsx --grep 売         :: 名前 / 参照 / コメントの部分一致
+xls2llm names book.xlsx --sheet Sheet2    :: そのシートのローカル名＋ブック全体の名前
+xls2llm names book.xlsx --json            :: JSON 配列
 
-xq cells book.xlsx --range 売上      :: 名前定義を範囲として展開
-xq vba book.xlsm                     :: {"codePage":1252,"modules":[...]}
-xq vba book.xlsm --module Module1    :: モジュール単体
-xq info book.xlsm                    :: シート・dimension・VBA・名前定義の要約
+xls2llm cells book.xlsx --range 売上      :: 名前定義を範囲として展開
+xls2llm vba book.xlsm                     :: {"codePage":1252,"modules":[...]}
+xls2llm vba book.xlsm --module Module1    :: モジュール単体
+xls2llm info book.xlsm                    :: シート・dimension・VBA・名前定義の要約
 
 :: バイナリ形式も同じ CLI
-xq cells book.xlsb --formulas --json
-xq cells book.xls  --formulas --json
-xq names book.xlsb --json
-xq vba   book.xls
-xq info  book.xls
+xls2llm cells book.xlsb --formulas --json
+xls2llm cells book.xls  --formulas --json
+xls2llm names book.xlsb --json
+xls2llm vba   book.xls
+xls2llm info  book.xls
 
 :: 式評価（C# 版のみ）
-xq book.xlsx -e "=A1"
-xq book.xlsx -e "=SUM(A1:A10)"
-xq book.xlsx --json -e "=IF(A1>0,\"OK\",\"NG\")"
-xq eval book.xlsx -e "=A1+B1"
+xls2llm book.xlsx -e "=A1"
+xls2llm book.xlsx -e "=SUM(A1:A10)"
+xls2llm book.xlsx --json -e "=IF(A1>0,\"OK\",\"NG\")"
+xls2llm eval book.xlsx -e "=A1+B1"
 ```
 
 CSV 出力（`--csv`）:
 
 ```bat
-xq cells book.xlsx --sheet Sheet1 --csv
+xls2llm cells book.xlsx --sheet Sheet1 --csv
 :: 商品名,数量
 :: りんご,10
 :: ...
@@ -110,12 +110,12 @@ xq cells book.xlsx --sheet Sheet1 --csv
 jq との組み合わせ:
 
 ```bash
-xq cells book.xlsx | jq -c 'select(.v=="りんご")'
-xq cells book.xlsx | jq -r 'select(.t=="n") | "\(.ref)=\(.v)"'
-xq names book.xlsx | jq -c 'select(.scope=="workbook")'
-xq names book.xlsx | jq -r 'select(.name=="売上") | .ref'
-xq vba book.xlsm | jq -r '.modules[] | "\(.name)\t\(.code|length)"'
-xq vba book.xlsm | jq -r '.modules[] | select(.name=="Module1") | .code'
+xls2llm cells book.xlsx | jq -c 'select(.v=="りんご")'
+xls2llm cells book.xlsx | jq -r 'select(.t=="n") | "\(.ref)=\(.v)"'
+xls2llm names book.xlsx | jq -c 'select(.scope=="workbook")'
+xls2llm names book.xlsx | jq -r 'select(.name=="売上") | .ref'
+xls2llm vba book.xlsm | jq -r '.modules[] | "\(.name)\t\(.code|length)"'
+xls2llm vba book.xlsm | jq -r '.modules[] | select(.name=="Module1") | .code'
 ```
 
 ### セル出力のスキーマ
@@ -141,7 +141,7 @@ xq vba book.xlsm | jq -r '.modules[] | select(.name=="Module1") | .code'
 
 `code` は VBA のソースそのまま（CRLF、`Attribute VB_*` ヘッダ込み）。
 
-### 名前定義の出力スキーマ（`xq names`）
+### 名前定義の出力スキーマ（`xls2llm names`）
 
 ```json
 {"name":"売上","scope":"workbook","sheet":null,"sheetId":null,
@@ -161,14 +161,14 @@ xq vba book.xlsm | jq -r '.modules[] | select(.name=="Module1") | .code'
 ### 名前定義を `--range` に使う
 
 ```bat
-xq cells book.xlsx --range 売上
-xq cells book.xlsx --range Sales --sheet Sheet1
+xls2llm cells book.xlsx --range 売上
+xls2llm cells book.xlsx --range Sales --sheet Sheet1
 ```
 
 - 解決順: `--sheet` 指定時はそのシートのローカル名 → ブック全体 → その他のローカル名
 - `--sheet` を省略すると、名前が指すシートを自動で使います
 - **複数領域の名前**（`Sheet1!$A$1,Sheet1!$C$1`）と**定数/数式の名前**（`Rate=0.1`）は
-  単一矩形にできないためエラーにします（`xq names` では参照を確認できます）
+  単一矩形にできないためエラーにします（`xls2llm names` では参照を確認できます）
 - シート名のクォート（`'Sheet 1'!$A$1:$B$2`）と `$` は解釈します
 
 ## 表示文字列（`--text`）
@@ -178,7 +178,7 @@ xq cells book.xlsx --range Sales --sheet Sheet1
 Excel の `TEXT()` 相当の表示文字列を `"text"` に追加します。
 
 ```bat
-xq cells book.xlsx --text
+xls2llm cells book.xlsx --text
 :: {"...","v":1234.5,"t":"n","text":"¥1,234.50"}
 :: {"...","v":45000,"t":"n","text":"2023/3/15"}
 ```
@@ -228,7 +228,7 @@ xq cells book.xlsx --text
 ```
 
 `-e` はセルの**値**を返すため、セルの表示形式は適用しません。
-表示形式込みの文字列が必要な場合は `xq cells --text` を使ってください。
+表示形式込みの文字列が必要な場合は `xls2llm cells --text` を使ってください。
 
 
 
@@ -237,14 +237,14 @@ xq cells book.xlsx --text
 C# 版では、Excel を起動せずにセル参照や簡単な数式を評価できます。
 
 ```bat
-xq book.xlsx -e "=A1"
-xq book.xlsx -e "=A1+B1"
-xq book.xlsx -e "=SUM(A1:A10)"
-xq book.xlsx --json -e "=IF(A1>0,\"OK\",\"NG\")"
-xq eval book.xlsx -e "=A1+B1"
+xls2llm book.xlsx -e "=A1"
+xls2llm book.xlsx -e "=A1+B1"
+xls2llm book.xlsx -e "=SUM(A1:A10)"
+xls2llm book.xlsx --json -e "=IF(A1>0,\"OK\",\"NG\")"
+xls2llm eval book.xlsx -e "=A1+B1"
 ```
 
-- `xq <file> -e EXPR` と `xq eval <file> -e EXPR` は同じ動作です。
+- `xls2llm <file> -e EXPR` と `xls2llm eval <file> -e EXPR` は同じ動作です。
 - 参照: `A1`, `$A$1`, `Sheet1!A1`, `'Sheet 1'!A1`, `A1:B2`, `F:H` / `$F:$H`（全列）, 名前定義
 - 演算子: `+ - * / ^ &`、比較（`= <> < <= > >=`）、`%`、括弧
 - 関数:
@@ -285,16 +285,16 @@ xq eval book.xlsx -e "=A1+B1"
 - `_xlfn.*` の新しい関数は、実装済みのもの以外は `#NAME?` になります。
 - キャッシュ値がある数式セルは再計算しません（将来 `--recalc` を検討）。
 - `INDIRECT` など実行時に決まる参照は依存関係グラフに静的に含めず、評価時にフォールバックします。
-- Rust 版 `xq-rs` には `-e` はまだ実装していません。
+- Rust 版 `xls2llm-rs` には `-e` はまだ実装していません。
 
 ## テスト
 
 ```bash
-dotnet test tests/xq-tests.csproj
+dotnet test tests/xls2llm-tests.csproj
 ```
 
-- `tests/XqTests.cs` … xUnit による評価器テスト（236ケース。参照、全列参照、演算、関数、入れ子関数、未実装関数、エラー、日付、依存関係グラフ、文字列/数値、`.xlsx` / `.xls` / `.xlsb`）
-- `tests/run_tests.ps1` … `dotnet test` と CLI スモークテスト（`xq.exe` のビルドも行う）
+- `tests/Xls2LlmTests.cs` … xUnit による評価器テスト（236ケース。参照、全列参照、演算、関数、入れ子関数、未実装関数、エラー、日付、依存関係グラフ、文字列/数値、`.xlsx` / `.xls` / `.xlsb`）
+- `tests/run_tests.ps1` … `dotnet test` と CLI スモークテスト（`xls2llm.exe` のビルドも行う）
 - `tests/fixtures/eval.xlsx` / `eval.xls` / `eval.xlsb` … テスト用ブック
 - `tests/fixtures/graph.xlsx` … 依存関係グラフ・循環参照のテスト用ブック
 - `tests/fixtures/types.xlsx` … 文字列 `"02"` / 数値 `2` / 表示形式 `00` のテスト用ブック
@@ -347,7 +347,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\run_tests.ps1
 rust/
 ├── Cargo.toml
 ├── src/main.rs
-└── xq-rs.exe     Windows x86_64 ビルド
+└── xls2llm-rs.exe     Windows x86_64 ビルド
 ```
 
 ```bash
@@ -387,7 +387,7 @@ samples/make_samples.py        再生成スクリプト
 powershell -ExecutionPolicy Bypass -File .\bench.ps1 -Runs 3
 ```
 
-- C# / Rust は `xq cells <file> --json > NUL` の wall time。
+- C# / Rust は `xls2llm cells <file> --json > NUL` の wall time。
 - COM はまず Excel COM（`Excel.Application` の `UsedRange.Value2`）を試し、
   失敗した場合は ADO/ACE COM（`ADODB.Connection` +
   `Microsoft.ACE.OLEDB.16.0` の `GetRows`）にフォールバックします。
@@ -398,7 +398,7 @@ powershell -ExecutionPolicy Bypass -File .\bench.ps1 -Runs 3
 
 実測（Windows 11 VM, 8 vCPU / 10 GB, .NET Framework 4.8）:
 
-| ファイル | C# `xq.exe` | Rust `xq-rs.exe` | COM |
+| ファイル | C# `xls2llm.exe` | Rust `xls2llm-rs.exe` | COM |
 |---|---:|---:|---:|
 | `sample_20000x30.xlsx` | **約 640 ms** | 約 1,090 ms | 約 1,593 ms（ADO/ACE COM） |
 | `sample_20000x30.xls`  | **約 515 ms** | 約 868 ms  | skipped（ACE が xlwt `.xls` を読めない） |
@@ -411,8 +411,8 @@ COM 版を測る場合は、Excel をアクティベーションした Windows �
 
 | 実装 | 時間 |
 |---|---:|
-| C# `xq.exe` | **約 68 ms** |
-| Rust `xq-rs.exe` | 約 372 ms |
+| C# `xls2llm.exe` | **約 68 ms** |
+| Rust `xls2llm-rs.exe` | 約 372 ms |
 
 C# 版は 100 件出力した時点で読み取りを打ち切ります。
 Rust 版は `calamine` がシート全体をパースするため、出力だけを 100 件に制限します。
@@ -434,7 +434,7 @@ Rust 版は `calamine` がシート全体をパースするため、出力だけ
 
 ## 実測（Windows 11 VM, 8 vCPU / 10 GB, .NET Framework 4.8）
 
-| 処理 | xq | 比較 |
+| 処理 | xls2llm | 比較 |
 |---|---|---|
 | 起動（`--version`） | **約 35 ms** | — |
 | 300,000 セル（50k行×6列）NDJSON | **約 315 ms**（≒95万セル/秒） | openpyxl 2,697 ms（**約8.6倍速**） |
@@ -455,11 +455,11 @@ Rust 版は `calamine` がシート全体をパースするため、出力だけ
 - **PowerShell の `>` は UTF-16 に変換します**。ファイルへ落とすときは:
 
   ```bat
-  cmd /c "xq cells book.xlsx > out.ndjson"
+  cmd /c "xls2llm cells book.xlsx > out.ndjson"
   ```
 
-  または `xq ... | Out-File -Encoding utf8 out.ndjson`。
-- 起動 35 ms は .NET Framework の CLR 初期化由来。`ngen install xq.exe` を試しても
+  または `xls2llm ... | Out-File -Encoding utf8 out.ndjson`。
+- 起動 35 ms は .NET Framework の CLR 初期化由来。`ngen install xls2llm.exe` を試しても
   ほとんど変わりませんでした（JIT より CLR 起動が支配的）。さらなる短縮は
   Native AOT / Rust / Go が必要。
 - ソースは C# 5 の範囲なので、**同じコードを .NET 10 でビルドすれば Linux でも動きます**
@@ -469,14 +469,14 @@ Rust 版は `calamine` がシート全体をパースするため、出力だけ
 
 | ファイル | 役割 |
 |---|---|
-| `src/xq.cs` | CLI・JSON 出力 |
+| `src/xls2llm.cs` | CLI・JSON 出力 |
 | `src/NumFmt.cs` | Excel 表示文字列エンジン（`--text`） |
 | `src/Xlsx.cs` | ZIP / workbook / sharedStrings / セル走査 / 名前定義 |
 | `src/Cfb.cs` | MS-CFB リーダ |
 | `src/Ovba.cs` | MS-OVBA 展開 + `dir` 解析 |
 | `src/A1.cs` | A1 番地・範囲の解析 |
 | `build.bat` | C# 5 ビルド |
-| `xq.exe` | ビルド済み（44 KB） |
+| `xls2llm.exe` | ビルド済み（44 KB） |
 
 ## 次のフェーズ候補
 
