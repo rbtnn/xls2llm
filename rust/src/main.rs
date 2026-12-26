@@ -6,7 +6,9 @@ use std::io::Write as IoWrite;
 use std::path::Path;
 use std::process::exit;
 
-const VERSION: &str = "xls2llm 0.2.0";
+mod xls_forms;
+
+const VERSION: &str = "xls2llm 0.2.1";
 const DEFAULT_MAX_ROWS: usize = 500;
 const DEFAULT_MAX_COLS: usize = 100;
 
@@ -247,6 +249,18 @@ fn render_workbook(file: &str, opts: &Options) -> Result<String, Box<dyn std::er
         warnings.push(format!("VBA project could not be read: {}", e));
     }
 
+    let form_controls = if xls_forms::is_xls_cfb(file) {
+        match xls_forms::read_xls_form_controls(file) {
+            Ok(v) => v,
+            Err(e) => {
+                warnings.push(format!("XLS form controls could not be read: {}", e));
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
     for name in selected {
         let (typ, visible) = sheets_meta
             .iter()
@@ -424,6 +438,44 @@ fn render_workbook(file: &str, opts: &Options) -> Result<String, Box<dyn std::er
             }
             let _ = writeln!(&mut out);
         }
+    }
+
+    let controls: Vec<&xls_forms::XlsFormControl> = form_controls
+        .iter()
+        .filter(|c| match opts.sheet {
+            Some(ref n) => c.sheet == *n,
+            None => true,
+        })
+        .collect();
+    if !controls.is_empty() {
+        let _ = writeln!(&mut out, "## Form Controls");
+        let _ = writeln!(&mut out);
+        let _ = writeln!(
+            &mut out,
+            "| Sheet | Object | Type | Option index | Checked |"
+        );
+        let _ = writeln!(&mut out, "|---|---|---|---|---|");
+        for c in controls {
+            let idx = c
+                .option_index
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let checked = match c.checked {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "-",
+            };
+            let _ = writeln!(
+                &mut out,
+                "| {} | 0x{:04X} | {} | {} | {} |",
+                md_escape_table(&c.sheet),
+                c.object_id,
+                xls_forms::form_type_name(c.object_type),
+                idx,
+                checked
+            );
+        }
+        let _ = writeln!(&mut out);
     }
 
     if !defined_names.is_empty() {
@@ -670,6 +722,12 @@ mod tests {
         assert!(md.contains("## Sheet: Data"));
         assert!(!md.contains("## Sheet: Other"));
         assert!(md.contains("A1:B2"));
+    }
+
+    #[test]
+    fn reads_xls_without_form_controls() {
+        let controls = xls_forms::read_xls_form_controls(&fixture("eval.xls")).unwrap();
+        assert!(controls.is_empty());
     }
 
     #[test]
