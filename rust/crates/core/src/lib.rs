@@ -2,6 +2,7 @@ use calamine::{open_workbook_auto_from_rs, Data, Reader, SheetType, SheetVisible
 use serde_json::{json, Value};
 use std::fmt::Write as FmtWrite;
 
+pub mod vba;
 pub mod xls_forms;
 
 const DEFAULT_MAX_ROWS: usize = 500;
@@ -58,10 +59,18 @@ pub fn render_workbook(
         }
     }
 
+    let mut vba_meta_warning: Option<String> = None;
+    let vba_meta = match vba::read_vba_metadata(bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            vba_meta_warning = Some(e);
+            None
+        }
+    };
     let vba_result = wb.vba_project();
-    let has_vba = vba_result.is_some();
+    let has_vba = vba_result.is_some() || vba_meta.is_some();
     let mut vba_refs: Vec<(String, String, String)> = Vec::new();
-    let mut vba_modules: Vec<(String, String)> = Vec::new();
+    let mut vba_modules: Vec<(String, String, Option<vba::VbaModuleMeta>)> = Vec::new();
     let mut vba_error: Option<String> = None;
     if let Some(result) = vba_result {
         if opts.include_vba {
@@ -76,7 +85,13 @@ pub fn render_workbook(
                     }
                     for name in project.get_module_names() {
                         let code = project.get_module(name).unwrap_or_default();
-                        vba_modules.push((name.to_string(), code));
+                        let meta = vba_meta.as_ref().and_then(|p| {
+                            p.modules
+                                .iter()
+                                .find(|m| m.name == name || m.stream == name)
+                                .cloned()
+                        });
+                        vba_modules.push((name.to_string(), code, meta));
                     }
                 }
                 Err(e) => vba_error = Some(e.to_string()),
@@ -123,6 +138,9 @@ pub fn render_workbook(
     let mut warnings: Vec<String> = Vec::new();
     if let Some(ref e) = vba_error {
         warnings.push(format!("VBA project could not be read: {}", e));
+    }
+    if let Some(ref e) = vba_meta_warning {
+        warnings.push(format!("VBA metadata could not be read: {}", e));
     }
 
     let form_controls = if xls_forms::is_xls_cfb_bytes(bytes) {
@@ -374,6 +392,16 @@ pub fn render_workbook(
         let _ = writeln!(&mut out, "## VBA Project");
         let _ = writeln!(&mut out);
         let _ = writeln!(&mut out, "- Modules: {}", vba_modules.len());
+        if let Some(ref meta) = vba_meta {
+            let _ = writeln!(&mut out, "- Code page: {}", meta.code_page);
+            if !meta.project_name.is_empty() {
+                let _ = writeln!(
+                    &mut out,
+                    "- Project: `{}`",
+                    md_escape_inline(&meta.project_name)
+                );
+            }
+        }
         if !vba_refs.is_empty() {
             let _ = writeln!(&mut out, "- References:");
             for (name, desc, path) in &vba_refs {
@@ -386,10 +414,23 @@ pub fn render_workbook(
             }
         }
         let _ = writeln!(&mut out);
-        for (name, code) in &vba_modules {
+        for (name, code, meta) in &vba_modules {
             let _ = writeln!(&mut out, "### Module: {}", name);
             let _ = writeln!(&mut out);
             let _ = writeln!(&mut out, "- Name: `{}`", md_escape_inline(name));
+            if let Some(m) = meta {
+                if !m.stream.is_empty() && m.stream != *name {
+                    let _ = writeln!(&mut out, "- Stream: `{}`", md_escape_inline(&m.stream));
+                }
+                let _ = writeln!(&mut out, "- Kind: {}", vba::module_kind_name(m.kind));
+                let _ = writeln!(&mut out, "- Offset: {}", m.offset);
+                if m.read_only {
+                    let _ = writeln!(&mut out, "- Read only: true");
+                }
+                if m.private {
+                    let _ = writeln!(&mut out, "- Private: true");
+                }
+            }
             let _ = writeln!(&mut out, "- Lines: {}", code.lines().count());
             let _ = writeln!(&mut out);
             let fence = code_fence(code);
@@ -624,11 +665,17 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::E
         Vec::new()
     };
 
+    let vba_meta = match vba::read_vba_metadata(bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            warnings.push(format!("VBA metadata could not be read: {}", e));
+            None
+        }
+    };
     let mut vba_references: Vec<Value> = Vec::new();
     let mut vba_modules: Vec<Value> = Vec::new();
-    let has_vba;
     let vba_result = wb.vba_project();
-    has_vba = vba_result.is_some();
+    let has_vba = vba_result.is_some() || vba_meta.is_some();
     if let Some(result) = vba_result {
         match result {
             Ok(project) => {
@@ -641,7 +688,23 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::E
                 }
                 for name in project.get_module_names() {
                     let code = project.get_module(name).unwrap_or_default();
-                    vba_modules.push(json!({"name": name, "code": code}));
+                    if let Some(meta) = vba_meta.as_ref().and_then(|p| {
+                        p.modules
+                            .iter()
+                            .find(|m| m.name == name || m.stream == name)
+                    }) {
+                        vba_modules.push(json!({
+                            "name": name,
+                            "code": code,
+                            "stream": meta.stream,
+                            "kind": vba::module_kind_name(meta.kind),
+                            "offset": meta.offset,
+                            "readonly": meta.read_only,
+                            "private": meta.private,
+                        }));
+                    } else {
+                        vba_modules.push(json!({"name": name, "code": code}));
+                    }
                 }
             }
             Err(e) => warnings.push(format!("VBA project could not be read: {}", e)),
@@ -739,6 +802,8 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::E
         "definedNames": defined_names_json,
         "hasVba": has_vba,
         "vba": {
+            "codePage": vba_meta.as_ref().map(|m| m.code_page),
+            "projectName": vba_meta.as_ref().map(|m| m.project_name.clone()),
             "references": vba_references,
             "modules": vba_modules,
         },

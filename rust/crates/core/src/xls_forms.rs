@@ -16,14 +16,14 @@ pub fn is_xls_cfb_bytes(data: &[u8]) -> bool {
     data.len() >= 8 && data[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
 }
 
-fn u16le(b: &[u8], pos: usize) -> Option<u16> {
+pub(crate) fn u16le(b: &[u8], pos: usize) -> Option<u16> {
     if pos + 2 > b.len() {
         return None;
     }
     Some(u16::from_le_bytes([b[pos], b[pos + 1]]))
 }
 
-fn u32le(b: &[u8], pos: usize) -> Option<u32> {
+pub(crate) fn u32le(b: &[u8], pos: usize) -> Option<u32> {
     if pos + 4 > b.len() {
         return None;
     }
@@ -35,7 +35,7 @@ fn u32le(b: &[u8], pos: usize) -> Option<u32> {
     ]))
 }
 
-struct Cfb {
+pub(crate) struct Cfb {
     data: Vec<u8>,
     sector_size: usize,
     mini_sector_size: usize,
@@ -50,6 +50,9 @@ struct Cfb {
 struct CfbEntry {
     name: String,
     typ: u8,
+    left: i32,
+    right: i32,
+    child: i32,
     start: u32,
     size: u32,
 }
@@ -111,7 +114,7 @@ fn read_mini_chain(
 }
 
 impl Cfb {
-    fn open(data: &[u8]) -> Result<Cfb, String> {
+    pub(crate) fn open(data: &[u8]) -> Result<Cfb, String> {
         if data.len() < 512
             || data[0] != 0xD0
             || data[1] != 0xCF
@@ -194,6 +197,9 @@ impl Cfb {
                 }
             }
             let typ = *dir_bytes.get(off + 66).unwrap_or(&0);
+            let left = u32le(&dir_bytes, off + 68).unwrap_or(0xFFFF_FFFF) as i32;
+            let right = u32le(&dir_bytes, off + 72).unwrap_or(0xFFFF_FFFF) as i32;
+            let child = u32le(&dir_bytes, off + 76).unwrap_or(0xFFFF_FFFF) as i32;
             let start = u32le(&dir_bytes, off + 116).unwrap_or(END);
             let size_low = u32le(&dir_bytes, off + 120).unwrap_or(0);
             let size_high = if major == 4 {
@@ -209,6 +215,9 @@ impl Cfb {
             entries.push(CfbEntry {
                 name,
                 typ,
+                left,
+                right,
+                child,
                 start,
                 size,
             });
@@ -243,7 +252,73 @@ impl Cfb {
         })
     }
 
-    fn stream(&self, names: &[&str]) -> Result<Vec<u8>, String> {
+    fn subtree(&self, root: i32) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node < 0 || node as usize >= self.entries.len() || !seen.insert(node) {
+                continue;
+            }
+            out.push(node as usize);
+            let e = &self.entries[node as usize];
+            if e.left >= 0 {
+                stack.push(e.left);
+            }
+            if e.right >= 0 {
+                stack.push(e.right);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn stream_in_storage(
+        &self,
+        storage: &str,
+        names: &[&str],
+    ) -> Result<Vec<u8>, String> {
+        let parent = self
+            .entries
+            .iter()
+            .position(|e| e.typ == 1 && e.name.eq_ignore_ascii_case(storage))
+            .ok_or_else(|| format!("CFB: storage not found: {}", storage))?;
+        let children = self.subtree(self.entries[parent].child);
+        for name in names {
+            for idx in &children {
+                let e = &self.entries[*idx];
+                if e.typ != 2 || !e.name.eq_ignore_ascii_case(name) {
+                    continue;
+                }
+                return self.read_entry(e);
+            }
+        }
+        Err(format!(
+            "CFB: stream not found: {}/{}",
+            storage,
+            names.join("/")
+        ))
+    }
+
+    fn read_entry(&self, e: &CfbEntry) -> Result<Vec<u8>, String> {
+        let size = e.size as usize;
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        if (e.size < self.mini_cutoff) && e.typ != 5 {
+            return read_mini_chain(
+                e.start,
+                &self.minifat,
+                &self.mini_stream,
+                self.mini_sector_size,
+                size,
+            );
+        }
+        let mut raw = read_chain(e.start, &self.fat, &self.data, self.sector_size)?;
+        raw.truncate(size);
+        Ok(raw)
+    }
+
+    pub(crate) fn stream(&self, names: &[&str]) -> Result<Vec<u8>, String> {
         for name in names {
             for e in &self.entries {
                 if e.typ != 2 || !e.name.eq_ignore_ascii_case(name) {
