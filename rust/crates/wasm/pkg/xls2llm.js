@@ -38,6 +38,9 @@ export async function createXls2Llm(source = new URL('./xls2llm_wasm.wasm', impo
     renderMarkdown(input) {
       return call('xls2llm_render_markdown', input);
     },
+    parseWorkbook(input) {
+      return JSON.parse(call('xls2llm_parse_workbook', input));
+    },
     readFormControls(input) {
       const text = call('xls2llm_read_form_controls', input);
       const value = JSON.parse(text);

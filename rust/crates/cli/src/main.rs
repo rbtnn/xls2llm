@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::exit;
 use xls2llm_core::{render_workbook, Options};
 
-const VERSION: &str = "xls2llm 0.3.0";
+const VERSION: &str = "xls2llm 0.4.0";
 const DEFAULT_MAX_ROWS: usize = 500;
 const DEFAULT_MAX_COLS: usize = 100;
 

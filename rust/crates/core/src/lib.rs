@@ -1,4 +1,5 @@
 use calamine::{open_workbook_auto_from_rs, Data, Reader, SheetType, SheetVisible};
+use serde_json::{json, Value};
 use std::fmt::Write as FmtWrite;
 
 pub mod xls_forms;
@@ -567,6 +568,186 @@ fn parse_col(s: &str) -> Option<u32> {
     }
 }
 
+fn data_json(v: Option<&Data>) -> Value {
+    match v {
+        None | Some(Data::Empty) => Value::Null,
+        Some(Data::Int(i)) => json!(i),
+        Some(Data::Float(f)) => json!(f),
+        Some(Data::String(s)) => json!(s),
+        Some(Data::Bool(b)) => json!(b),
+        Some(Data::DateTime(dt)) => json!(dt.as_f64()),
+        Some(Data::DateTimeIso(s)) => json!(s),
+        Some(Data::DurationIso(s)) => json!(s),
+        Some(Data::Error(e)) => json!(format!("{:?}", e)),
+    }
+}
+
+fn form_control_json(c: &xls_forms::XlsFormControl) -> Value {
+    json!({
+        "sheet": c.sheet,
+        "objectId": c.object_id,
+        "objectType": c.object_type,
+        "kind": xls_forms::form_type_name(c.object_type),
+        "optionIndex": c.option_index,
+        "checked": c.checked,
+    })
+}
+
+/// Structured workbook data for applications such as msd-document-validator.
+///
+/// `rows` contains values only (null for empty cells), matching a 2-D
+/// worksheet view. Formulas and form controls are exposed separately.
+pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
+    let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))?;
+    let sheets_meta: Vec<(String, SheetType, SheetVisible)> = wb
+        .sheets_metadata()
+        .iter()
+        .map(|s| (s.name.clone(), s.typ, s.visible))
+        .collect();
+    let sheet_names = wb.sheet_names();
+    let defined_names: Vec<(String, String)> = wb
+        .defined_names()
+        .iter()
+        .map(|(n, r)| (n.clone(), r.clone()))
+        .collect();
+
+    let mut warnings: Vec<String> = Vec::new();
+    let form_controls = if xls_forms::is_xls_cfb_bytes(bytes) {
+        match xls_forms::read_xls_form_controls_bytes(bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                warnings.push(format!("XLS form controls could not be read: {}", e));
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut vba_references: Vec<Value> = Vec::new();
+    let mut vba_modules: Vec<Value> = Vec::new();
+    let has_vba;
+    let vba_result = wb.vba_project();
+    has_vba = vba_result.is_some();
+    if let Some(result) = vba_result {
+        match result {
+            Ok(project) => {
+                for r in project.get_references() {
+                    vba_references.push(json!({
+                        "name": r.name,
+                        "description": r.description,
+                        "path": r.path.to_string_lossy(),
+                    }));
+                }
+                for name in project.get_module_names() {
+                    let code = project.get_module(name).unwrap_or_default();
+                    vba_modules.push(json!({"name": name, "code": code}));
+                }
+            }
+            Err(e) => warnings.push(format!("VBA project could not be read: {}", e)),
+        }
+    }
+
+    let mut sheets: Vec<Value> = Vec::new();
+    for name in &sheet_names {
+        let (typ, visible) = sheets_meta
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, t, v)| (format!("{:?}", t), format!("{:?}", v)))
+            .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
+
+        let range = match wb.worksheet_range(name) {
+            Ok(r) => r,
+            Err(e) => {
+                warnings.push(format!("Sheet `{}` could not be read: {}", name, e));
+                sheets.push(json!({
+                    "name": name,
+                    "type": typ,
+                    "visibility": visible,
+                    "range": null,
+                    "rows": [],
+                    "formulas": [],
+                }));
+                continue;
+            }
+        };
+
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let mut formulas: Vec<Value> = Vec::new();
+        let range_ref = match (range.start(), range.end()) {
+            (Some(s), Some(e)) => {
+                for r in 0..=e.0 {
+                    let mut row = Vec::with_capacity(e.1 as usize + 1);
+                    for c in 0..=e.1 {
+                        row.push(data_json(range.get_value((r, c))));
+                    }
+                    rows.push(row);
+                }
+                if let Ok(fr) = wb.worksheet_formula(name) {
+                    for r in s.0..=e.0 {
+                        for c in s.1..=e.1 {
+                            if let Some(f) = fr
+                                .get_value((r, c))
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                            {
+                                let f = if f.starts_with('=') {
+                                    f.to_string()
+                                } else {
+                                    format!("={}", f)
+                                };
+                                formulas.push(json!({
+                                    "ref": cell_ref(r, c),
+                                    "formula": f,
+                                }));
+                            }
+                        }
+                    }
+                }
+                format!("{}:{}", cell_ref(s.0, s.1), cell_ref(e.0, e.1))
+            }
+            _ => {
+                warnings.push(format!("Sheet `{}` is empty", name));
+                Value::Null.to_string()
+            }
+        };
+
+        let range_value = if range_ref == "null" {
+            Value::Null
+        } else {
+            json!(range_ref)
+        };
+        sheets.push(json!({
+            "name": name,
+            "type": typ,
+            "visibility": visible,
+            "range": range_value,
+            "rows": rows,
+            "formulas": formulas,
+        }));
+    }
+
+    let controls: Vec<Value> = form_controls.iter().map(form_control_json).collect();
+    let defined_names_json: Vec<Value> = defined_names
+        .iter()
+        .map(|(n, r)| json!({"name": n, "ref": r}))
+        .collect();
+
+    let out = json!({
+        "format": "xls2llm-workbook/v1",
+        "sheets": sheets,
+        "definedNames": defined_names_json,
+        "hasVba": has_vba,
+        "vba": {
+            "references": vba_references,
+            "modules": vba_modules,
+        },
+        "formControls": controls,
+        "warnings": warnings,
+    });
+    Ok(serde_json::to_string(&out)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,6 +792,21 @@ mod tests {
         assert!(md.contains("## Sheet: Data"));
         assert!(!md.contains("## Sheet: Other"));
         assert!(md.contains("A1:B2"));
+    }
+
+    #[test]
+    fn parses_structured_workbook_json() {
+        let bytes = std::fs::read(fixture("eval.xlsx")).unwrap();
+        let text = parse_workbook_json(&bytes).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["format"], "xls2llm-workbook/v1");
+        assert_eq!(value["sheets"][0]["name"], "Data");
+        assert_eq!(value["sheets"][0]["rows"][0][0].as_f64(), Some(1.0));
+        assert!(value["sheets"][0]["formulas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["formula"] == "=SUM(A1:A3)"));
     }
 
     #[test]

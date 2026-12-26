@@ -149,8 +149,14 @@ rust/crates/wasm/pkg/
 import { createXls2Llm } from './xls2llm.js';
 
 const core = await createXls2Llm(); // xls2llm_wasm.wasm を読み込む
+const workbook = core.parseWorkbook(new Uint8Array(buf));
 const controls = core.readFormControls(new Uint8Array(buf));
 const markdown = core.renderMarkdown(new Uint8Array(buf));
+
+// workbook.sheets[].rows      … 2次元のセル値（空セルは null）
+// workbook.sheets[].formulas  … { ref, formula }
+// workbook.formControls       … { sheet, objectId, kind, optionIndex, checked }
+// workbook.definedNames, workbook.vba
 ```
 
 `msd-document-validator` では、まず `.xls` のラジオボタン読み取りを `readFormControls` に置き換え、既存の `radio_reader.js` はフォールバックとして残しています。

@@ -55,6 +55,7 @@ rustup target add wasm32-unknown-unknown
 ```javascript
 import { createXls2Llm } from './pkg/xls2llm.js';
 const core = await createXls2Llm();
+const workbook = core.parseWorkbook(bytes); // structured JSON (rows/formulas/forms/VBA)
 const controls = core.readFormControls(bytes);
 const markdown = core.renderMarkdown(bytes);
 ```

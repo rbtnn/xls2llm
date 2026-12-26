@@ -1,6 +1,6 @@
 use std::slice;
 use xls2llm_core::xls_forms::{form_type_name, read_xls_form_controls_bytes};
-use xls2llm_core::{render_workbook, Options};
+use xls2llm_core::{parse_workbook_json, render_workbook, Options};
 
 fn pack_string(s: String) -> u64 {
     let mut bytes = s.into_bytes().into_boxed_slice();
@@ -101,5 +101,18 @@ pub unsafe extern "C" fn xls2llm_read_form_controls(ptr: *const u8, len: usize) 
             pack_string(out)
         }
         Err(e) => pack_string(format!("{{\"error\":\"{}\"}}", json_escape(&e))),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn xls2llm_parse_workbook(ptr: *const u8, len: usize) -> u64 {
+    let data = if len == 0 || ptr.is_null() {
+        &[][..]
+    } else {
+        slice::from_raw_parts(ptr, len)
+    };
+    match parse_workbook_json(data) {
+        Ok(json) => pack_string(json),
+        Err(e) => pack_string(format!("{{\"error\":\"{}\"}}", json_escape(&e.to_string()))),
     }
 }
