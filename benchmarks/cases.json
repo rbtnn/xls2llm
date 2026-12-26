@@ -1,0 +1,27 @@
+{
+  "format": "xls2llm-bench/v1",
+  "name": "xls2llm-smoke-xls",
+  "cases": [
+    {
+      "id": "eval_xls",
+      "file": "tests/fixtures/eval.xls",
+      "questions": [
+        {
+          "id": "sheets",
+          "question": "このブックに含まれるシート名をすべて挙げてください。",
+          "expect": { "type": "all_contains", "values": ["Data", "Other"] }
+        },
+        {
+          "id": "data_sum",
+          "question": "DataシートのA1、A2、A3の値の合計を数値で答えてください。",
+          "expect": { "type": "numeric", "value": 6 }
+        },
+        {
+          "id": "other_values",
+          "question": "OtherシートのA1とA2の値を答えてください。",
+          "expect": { "type": "all_contains", "values": ["10", "20"] }
+        }
+      ]
+    }
+  ]
+}

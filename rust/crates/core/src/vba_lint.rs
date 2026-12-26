@@ -62,6 +62,22 @@ struct ProcScope {
     gotos: Vec<(usize, String)>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct ParamInfo {
+    name: String,
+    optional: bool,
+    param_array: bool,
+    type_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ProcSignature {
+    name: String,
+    min_args: usize,
+    max_args: Option<usize>,
+    params: Vec<ParamInfo>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ModuleScope {
     option_explicit: bool,
@@ -385,7 +401,8 @@ fn parse_proc_header(tokens: &[Token]) -> Option<(&'static str, String, usize)> 
     Some((kind, rest[i].text.clone(), i))
 }
 
-fn parse_params(tokens: &[Token], start: usize) -> Vec<String> {
+
+fn parse_param_infos(tokens: &[Token], start: usize) -> Vec<ParamInfo> {
     let mut out = Vec::new();
     let mut i = start;
     let mut depth = 0i32;
@@ -416,30 +433,175 @@ fn parse_params(tokens: &[Token], start: usize) -> Vec<String> {
         i += 1;
     }
     for seg in segments {
-        let seg: Vec<Token> = seg
-            .into_iter()
-            .filter(|t| !t.is_sym("(") && !t.is_sym(")"))
-            .collect();
-        let mut name = None;
+        let mut name: Option<String> = None;
+        let mut optional = false;
+        let mut param_array = false;
+        let mut type_name: Option<String> = None;
+        let mut want_type = false;
+        let mut depth = 0i32;
         for t in seg {
+            if t.is_sym("(") {
+                depth += 1;
+                continue;
+            }
+            if t.is_sym(")") {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            if depth > 0 {
+                continue;
+            }
+            if t.is_sym("=") {
+                break;
+            }
             if t.kind != TokKind::Word {
                 continue;
             }
             let l = t.lower();
-            if matches!(
-                l.as_str(),
-                "byval" | "byref" | "optional" | "paramarray" | "as" | "new"
-            ) {
+            if want_type {
+                type_name = Some(t.text.clone());
+                want_type = false;
                 continue;
             }
-            name = Some(t.text);
-            break;
+            if l == "as" {
+                want_type = true;
+                continue;
+            }
+            if l == "optional" {
+                optional = true;
+                continue;
+            }
+            if l == "paramarray" {
+                param_array = true;
+                optional = false;
+                continue;
+            }
+            if matches!(l.as_str(), "byval" | "byref" | "new") {
+                continue;
+            }
+            if name.is_none() {
+                name = Some(norm_var(&t.text));
+            }
         }
         if let Some(n) = name {
-            out.push(norm_var(&n));
+            out.push(ParamInfo {
+                name: n,
+                optional,
+                param_array,
+                type_name,
+            });
         }
     }
     out
+}
+
+fn parse_proc_signature(tokens: &[Token]) -> Option<ProcSignature> {
+    let (kind, name, name_idx) = parse_proc_header(tokens)?;
+    let params = parse_param_infos(tokens, name_idx + 1);
+    let min_args = params
+        .iter()
+        .filter(|p| !p.optional && !p.param_array)
+        .count();
+    let max_args = if params.iter().any(|p| p.param_array) {
+        None
+    } else {
+        Some(params.len())
+    };
+    let _ = kind;
+    Some(ProcSignature {
+        name: name,
+        min_args,
+        max_args,
+        params,
+    })
+}
+
+fn merge_signature(
+    sigs: &mut HashMap<String, Option<ProcSignature>>,
+    sig: ProcSignature,
+) {
+    let key = norm_var(&sig.name);
+    match sigs.get(&key) {
+        None => {
+            sigs.insert(key, Some(sig));
+        }
+        Some(Some(old)) => {
+            if old != &sig {
+                sigs.insert(key, None);
+            }
+        }
+        Some(None) => {}
+    }
+}
+
+fn check_proc_calls(
+    line: &LogicalLine,
+    module: &str,
+    sigs: &HashMap<String, Option<ProcSignature>>,
+    diagnostics: &mut Vec<VbaDiagnostic>,
+) {
+    let toks = &line.tokens;
+    for i in 0..toks.len() {
+        if toks[i].kind != TokKind::Word
+            || i + 1 >= toks.len()
+            || !toks[i + 1].is_sym("(")
+        {
+            continue;
+        }
+        if i > 0 && toks[i - 1].is_sym(".") {
+            continue;
+        }
+        let key = norm_var(&toks[i].text);
+        let sig = match sigs.get(&key) {
+            Some(Some(sig)) => sig,
+            _ => continue,
+        };
+        let mut depth = 1i32;
+        let mut arg_count = 0usize;
+        let mut cur_has = false;
+        let mut j = i + 2;
+        while j < toks.len() {
+            let t = &toks[j];
+            if t.is_sym("(") {
+                depth += 1;
+                cur_has = true;
+            } else if t.is_sym(")") {
+                depth -= 1;
+                if depth == 0 {
+                    if cur_has || arg_count > 0 {
+                        arg_count += 1;
+                    }
+                    break;
+                }
+                cur_has = true;
+            } else if t.is_sym(",") && depth == 1 {
+                arg_count += 1;
+                cur_has = false;
+            } else {
+                cur_has = true;
+            }
+            j += 1;
+        }
+        let too_few = arg_count < sig.min_args;
+        let too_many = sig.max_args.map(|m| arg_count > m).unwrap_or(false);
+        if too_few || too_many {
+            let expected = match sig.max_args {
+                None => format!("at least {} argument(s)", sig.min_args),
+                Some(max) if sig.min_args == max => format!("{} argument(s)", max),
+                Some(max) => format!("{}..{} argument(s)", sig.min_args, max),
+            };
+            diagnostics.push(VbaDiagnostic {
+                module: module.to_string(),
+                line: line.line,
+                severity: "error",
+                code: "VBA2001",
+                message: format!(
+                    "procedure '{}' expects {}, got {}",
+                    toks[i].text, expected, arg_count
+                ),
+            });
+        }
+    }
 }
 
 fn declaration_names(tokens: &[Token], start: usize) -> Vec<String> {
@@ -463,6 +625,7 @@ fn declaration_names(tokens: &[Token], start: usize) -> Vec<String> {
             if matches!(
                 l.as_str(),
                 "preserve" | "withevents" | "as" | "new" | "long" | "string" | "variant"
+                    | "dim" | "private" | "public" | "global" | "static" | "const" | "redim"
             ) {
                 i += 1;
                 continue;
@@ -540,12 +703,12 @@ fn current_proc_mut(m: &mut ModuleScope) -> Option<&mut ProcScope> {
     }
 }
 
-fn add_local(m: &mut ModuleScope, name: &str) {
+fn add_local(m: &mut ModuleScope, name: &str) -> bool {
     let n = norm_var(name);
     if let Some(p) = current_proc_mut(m) {
-        p.locals.insert(n);
+        p.locals.insert(n)
     } else {
-        m.vars.insert(n);
+        m.vars.insert(n)
     }
 }
 
@@ -556,7 +719,12 @@ fn is_declaration_keyword(s: &str) -> bool {
     )
 }
 
-fn analyze_module(module: &str, code: &str, diagnostics: &mut Vec<VbaDiagnostic>) {
+fn analyze_module(
+    module: &str,
+    code: &str,
+    sigs: &HashMap<String, Option<ProcSignature>>,
+    diagnostics: &mut Vec<VbaDiagnostic>,
+) {
     let lines = logical_lines(code, module, diagnostics);
     let mut m = ModuleScope::default();
     let mut module_proc_lines = HashMap::new();
@@ -673,8 +841,18 @@ fn analyze_module(module: &str, code: &str, diagnostics: &mut Vec<VbaDiagnostic>
                 labels: HashSet::new(),
                 gotos: Vec::new(),
             };
-            for p in parse_params(&line.tokens, name_idx + 1) {
-                scope.locals.insert(p.to_ascii_lowercase());
+            let mut seen_params = HashSet::new();
+            for p in parse_param_infos(&line.tokens, name_idx + 1) {
+                if !seen_params.insert(p.name.clone()) {
+                    diagnostics.push(VbaDiagnostic {
+                        module: module.to_string(),
+                        line: line.line,
+                        severity: "error",
+                        code: "VBA2002",
+                        message: format!("duplicate declaration: {}", p.name),
+                    });
+                }
+                scope.locals.insert(p.name);
             }
             if kind == "Function" {
                 scope.locals.insert(key.clone());
@@ -838,7 +1016,16 @@ fn analyze_module(module: &str, code: &str, diagnostics: &mut Vec<VbaDiagnostic>
             if di == 0 {
                 let names = declaration_names(&line.tokens, di + 1);
                 for n in names {
-                    add_local(&mut m, &n);
+                    let added = add_local(&mut m, &n);
+                    if !added && m.cond_stack.is_empty() {
+                        diagnostics.push(VbaDiagnostic {
+                            module: module.to_string(),
+                            line: line.line,
+                            severity: "error",
+                            code: "VBA2002",
+                            message: format!("duplicate declaration: {}", n),
+                        });
+                    }
                 }
                 continue;
             }
@@ -879,6 +1066,8 @@ fn analyze_module(module: &str, code: &str, diagnostics: &mut Vec<VbaDiagnostic>
                 }
             }
         }
+
+        check_proc_calls(line, module, sigs, diagnostics);
 
         // GoTo / GoSub target collection
         for i in 0..line.tokens.len() {
@@ -923,9 +1112,21 @@ fn analyze_module(module: &str, code: &str, diagnostics: &mut Vec<VbaDiagnostic>
 }
 
 pub fn analyze_modules(modules: &[(String, String)]) -> Vec<VbaDiagnostic> {
+    let mut sigs: HashMap<String, Option<ProcSignature>> = HashMap::new();
+    for (name, code) in modules {
+        let mut dummy = Vec::new();
+        for line in logical_lines(code, name, &mut dummy) {
+            if line.raw.starts_with('#') {
+                continue;
+            }
+            if let Some(sig) = parse_proc_signature(&line.tokens) {
+                merge_signature(&mut sigs, sig);
+            }
+        }
+    }
     let mut diagnostics = Vec::new();
     for (name, code) in modules {
-        analyze_module(name, code, &mut diagnostics);
+        analyze_module(name, code, &sigs, &mut diagnostics);
     }
     diagnostics
 }
@@ -950,6 +1151,40 @@ mod tests {
             "Option Explicit\nSub Test()\n Dim i As Long\n If True Then\n  For i = 1 To 3\n   Debug.Print i\n  Next i\n End If\nEnd Sub\n".to_string(),
         )]);
         assert!(d.is_empty(), "{:?}", d);
+    }
+
+    #[test]
+    fn detects_procedure_argument_count_mismatch() {
+        let d = analyze_modules(&[
+            (
+                "Module1".to_string(),
+                "Sub Helper(x As Long)\nEnd Sub\nSub Test()\n Helper 1, 2\n Helper(1, 2)\nEnd Sub\n".to_string(),
+            ),
+            (
+                "Module2".to_string(),
+                "Sub Caller()\n Helper(1)\n Helper()\nEnd Sub\n".to_string(),
+            ),
+        ]);
+        let arity: Vec<_> = d.iter().filter(|x| x.code == "VBA2001").collect();
+        assert_eq!(arity.len(), 2, "{:?}", d);
+    }
+
+    #[test]
+    fn accepts_optional_and_paramarray_arguments() {
+        let d = analyze_modules(&[(
+            "Module1".to_string(),
+            "Sub Helper(a As Long, Optional b As Long = 1)\nEnd Sub\nSub Test()\n Helper 1\n Helper(1, 2)\nEnd Sub\n".to_string(),
+        )]);
+        assert!(d.is_empty(), "{:?}", d);
+    }
+
+    #[test]
+    fn detects_duplicate_parameters_and_locals() {
+        let d = analyze_modules(&[(
+            "Module1".to_string(),
+            "Sub Test(x As Long, x As Long)\n Dim y As Long\n Dim y As String\nEnd Sub\n".to_string(),
+        )]);
+        assert!(d.iter().filter(|x| x.code == "VBA2002").count() >= 2, "{:?}", d);
     }
 
     #[test]

@@ -2,6 +2,7 @@ use calamine::{open_workbook_auto_from_rs, Data, Reader, SheetType, SheetVisible
 use serde_json::{json, Value};
 use std::fmt::Write as FmtWrite;
 
+pub mod formula;
 pub mod vba;
 pub mod vba_lint;
 pub mod xls_forms;

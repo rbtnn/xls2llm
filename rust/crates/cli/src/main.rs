@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Write as IoWrite;
 use std::path::Path;
 use std::process::exit;
+use xls2llm_core::formula::eval_formula;
 use xls2llm_core::{render_workbook, Options};
 
 const VERSION: &str = "xls2llm 0.6.0";
@@ -10,15 +11,25 @@ const DEFAULT_MAX_ROWS: usize = 500;
 const DEFAULT_MAX_COLS: usize = 100;
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         usage();
         exit(2);
+    }
+    let mut eval_mode = false;
+    if args.first().map(|s| s == "eval").unwrap_or(false) {
+        eval_mode = true;
+        args.remove(0);
+        if args.is_empty() {
+            usage();
+            exit(2);
+        }
     }
 
     let mut opts = Options::default();
     let mut input: Option<String> = None;
     let mut output: Option<String> = None;
+    let mut expr: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
@@ -36,6 +47,13 @@ fn main() {
                 match args.get(i) {
                     Some(v) => output = Some(v.clone()),
                     None => fail(2, "--output needs a value"),
+                }
+            }
+            "-e" | "--expr" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => expr = Some(v.clone()),
+                    None => fail(2, "--expr needs a formula"),
                 }
             }
             "--sheet" => {
@@ -93,6 +111,31 @@ fn main() {
         .and_then(|s| s.to_str())
         .unwrap_or(&input);
 
+    if eval_mode || expr.is_some() {
+        let expr = match expr {
+            Some(v) => v,
+            None => fail(2, "eval needs --expr FORMULA"),
+        };
+        match eval_formula(&data, opts.sheet.as_deref(), &expr) {
+            Ok(value) => {
+                let bytes = format!("{}\n", value);
+                let result = match output.as_deref() {
+                    Some("-") | None => std::io::stdout().write_all(bytes.as_bytes()),
+                    Some(path) => fs::write(path, bytes.as_bytes()),
+                };
+                if let Err(e) = result {
+                    eprintln!("xls2llm: {}", e);
+                    exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("xls2llm: {}", e);
+                exit(1);
+            }
+        }
+        return;
+    }
+
     match render_workbook(&data, file_name, &opts) {
         Ok(markdown) => {
             let bytes = markdown.as_bytes();
@@ -120,7 +163,9 @@ fn fail(code: i32, msg: &str) -> ! {
 fn usage() {
     eprintln!("{}", VERSION);
     eprintln!("usage: xls2llm <file.xlsx|file.xlsm|file.xlsb|file.xls> [options]");
+    eprintln!("       xls2llm eval <file> --expr FORMULA [--sheet NAME]");
     eprintln!();
+    eprintln!("  -e, --expr FORMULA    evaluate a formula (e.g. '=SUM(A1:A10)')");
     eprintln!("  -o, --output FILE     write Markdown to FILE (default: stdout)");
     eprintln!("  --sheet NAME          only this sheet");
     eprintln!("  --range A1:D20|NAME   only this rectangle (or a defined name)");

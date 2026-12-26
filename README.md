@@ -23,6 +23,8 @@ xls2llm book.xlsm
 xls2llm book.xlsm -o book.md
 xls2llm book.xlsm --sheet Sheet1 --range A1:F200
 xls2llm book.xlsm --no-vba --no-formulas
+xls2llm eval book.xlsm --sheet Sheet1 --expr '=SUM(A1:A10)'
+xls2llm book.xlsm -e '=VLOOKUP(2,A1:B3,2,FALSE)' --sheet Data
 ```
 
 - 既定では Markdown を標準出力へ出します。
@@ -34,6 +36,10 @@ xls2llm book.xlsm --no-vba --no-formulas
   - 省略した場合は Markdown に明示的な `Truncated` 行を出します。
 - `--no-vba` で VBA セクションを省略します。
 - `--no-formulas` で数式を省略し、キャッシュ値だけを出します。
+- `-e FORMULA` / `--expr FORMULA` で数式を評価して結果だけを出力します。`eval` サブコマンドでも同じです。
+  - セル参照・範囲・シート参照・名前定義・演算子・基本的な Excel 関数に対応します。
+  - キャッシュのない数式セルは依存関係をたどって再計算します。循環参照は `#REF!`、未対応関数は `#UNIMPLEMENT!` になります。
+  - 対応関数の例: `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `IF`, `IFERROR`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `MOD`, `POWER`, `SQRT`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `LEN`, `LEFT`, `RIGHT`, `MID`, `TRIM`, `UPPER`, `LOWER`, `CONCATENATE`, `VALUE`, `SUBSTITUTE`, `REPLACE`, `VLOOKUP`, `INDEX`, `MATCH`, `ROWS`, `COLUMNS`, `DATE`, `YEAR`, `MONTH`, `DAY`, `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`, `ISNA`, `TRUE`, `FALSE`, `NA`, `PI`。
 
 ## 出力例
 
@@ -109,7 +115,7 @@ Option Explicit
 - 名前定義
 - VBA モジュールのソースコード
 - VBA の参照設定、コードページ、プロジェクト名、モジュールメタデータ
-- VBA 静的分析（ブロック対応・プロシージャ重複・ラベル・パラメータ/ローカル変数など）
+- VBA 静的分析（ブロック対応・プロシージャ重複・ラベル・パラメータ/ローカル変数・プロシージャ呼び出し引数など）
 - `.xls` のフォームコントロール（`OBJ` レコード: OptionButton / CheckBox など）
   - シート、オブジェクト種別、オブジェクトID、OptionButton の連番、選択状態
 - 取得できなかったシート・VBA・フォームコントロールの警告
@@ -123,7 +129,8 @@ Option Explicit
 - セルの表示形式（`numFmt`）による表示文字列は未実装です。グリッドには生の値または数式を出します。
 - `.xls` のフォームコントロールは BIFF8 の `OBJ` レコードから読みます。OptionButton のラベル文字列は汎用には取得しないため、連番と選択状態を出力します。
 - セルのコメント、結合セル、テーブル、入力規則、図形、ピボット、グラフは未実装です。
-- `-e` による数式評価はありません。
+- 数式エンジンは Excel の全関数・全表示形式を再現するものではありません。未対応関数は `#UNIMPLEMENT!` を返します。VBA のユーザー定義関数は評価できません。
+- セルにキャッシュ値がある場合はキャッシュを優先します。`TEXT` の表示形式や日付の 1900 年うるう年補正など、一部の Excel 互換仕様は簡易実装です。
 
 ## WebAssembly / 他プロジェクトからの利用
 
@@ -152,6 +159,7 @@ const core = await createXls2Llm(); // xls2llm_wasm.wasm を読み込む
 const workbook = core.parseWorkbook(new Uint8Array(buf));
 const controls = core.readFormControls(new Uint8Array(buf));
 const markdown = core.renderMarkdown(new Uint8Array(buf));
+const value = core.evalFormula(new Uint8Array(buf), '=SUM(A1:A10)', 'Sheet1');
 
 // workbook.sheets[].rows      … 2次元のセル値（空セルは null）
 // workbook.sheets[].formulas  … { ref, formula }
@@ -184,14 +192,28 @@ const markdown = core.renderMarkdown(new Uint8Array(buf));
 - `Else` / `ElseIf` / `Case` のブロック外使用
 - ラベルの重複、`GoTo` 先の未定義
 - `Option Explicit` がある場合の単純な未宣言変数（`Dim` / `Const` / 引数 / 関数戻り値 / 型サフィックスを考慮）
+- プロシージャのパラメータ・ローカル変数の重複宣言（`VBA2002`）
+- プロジェクト内の `Sub` / `Function` 呼び出しの引数個数チェック。`Optional` と `ParamArray` を考慮します（`VBA2001`）
 - 括弧 `()` の対応
 - `#If` / `#Else` / `#End If` の条件分岐をまたいだ重複プロシージャの扱い
 
 制限:
 
-- Excel のオブジェクトモデルや COM 参照を含む完全な型チェックは行いません。
+- Excel のオブジェクトモデルや COM 参照を含む完全な型推論・型チェックは行いません。型名の解決、代入式の型整合性、ユーザー定義型のメンバー検査は未実装です。
+- プロシージャ呼び出しの引数チェックは括弧付き呼び出しが対象です。括弧なしの `Foo a, b` や `Call Foo(a, b)` の一部の VBA 構文は対象外です。
 - `CreateObject` などの遅延バインディングや実行時エラーは判定できません。
 - VBA コンパイラと完全に同一の診断ではありません。
+
+## LLM 理解ベンチマーク
+
+`xls2llm` の Markdown を LLM に与えて、ワークブックに関する質問へ正しく回答できるかを測るベンチマークがあります。
+
+```bash
+./benchmarks/run.py --dry-run
+./benchmarks/run.py --endpoint http://127.0.0.1:8000/v1 --model qwen4
+```
+
+詳細は [`benchmarks/README.md`](benchmarks/README.md) を参照してください。非公開の `xls-samples` を使うケースと結果は `benchmarks/local/` / `benchmarks/results/` に置き、gitignore されています。
 
 ## テストとサンプル
 

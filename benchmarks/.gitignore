@@ -1,0 +1,8 @@
+# Local, private benchmark inputs/results (e.g. from xls-samples).
+# Never commit or push workbook contents or derived answers.
+local/
+results/
+
+# Python bytecode
+__pycache__/
+*.pyc

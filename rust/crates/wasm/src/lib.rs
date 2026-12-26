@@ -1,5 +1,6 @@
 use std::slice;
 use xls2llm_core::xls_forms::{form_type_name, read_xls_form_controls_bytes};
+use xls2llm_core::formula::eval_formula;
 use xls2llm_core::{parse_workbook_json, render_workbook, Options};
 
 fn pack_string(s: String) -> u64 {
@@ -114,5 +115,49 @@ pub unsafe extern "C" fn xls2llm_parse_workbook(ptr: *const u8, len: usize) -> u
     match parse_workbook_json(data) {
         Ok(json) => pack_string(json),
         Err(e) => pack_string(format!("{{\"error\":\"{}\"}}", json_escape(&e.to_string()))),
+    }
+}
+
+
+#[no_mangle]
+pub unsafe extern "C" fn xls2llm_eval_formula(
+    ptr: *const u8,
+    len: usize,
+    sheet_ptr: *const u8,
+    sheet_len: usize,
+    expr_ptr: *const u8,
+    expr_len: usize,
+) -> u64 {
+    let data = if len == 0 || ptr.is_null() {
+        &[][..]
+    } else {
+        slice::from_raw_parts(ptr, len)
+    };
+    let sheet = if sheet_len == 0 || sheet_ptr.is_null() {
+        None
+    } else {
+        std::str::from_utf8(slice::from_raw_parts(sheet_ptr, sheet_len)).ok()
+    };
+    let expr = if expr_len == 0 || expr_ptr.is_null() {
+        ""
+    } else {
+        match std::str::from_utf8(slice::from_raw_parts(expr_ptr, expr_len)) {
+            Ok(v) => v,
+            Err(_) => {
+                return pack_string(
+                    "{\"ok\":false,\"error\":\"expression is not valid UTF-8\"}".to_string(),
+                )
+            }
+        }
+    };
+    match eval_formula(data, sheet, expr) {
+        Ok(value) => pack_string(format!(
+            "{{\"ok\":true,\"value\":\"{}\"}}",
+            json_escape(&value)
+        )),
+        Err(e) => pack_string(format!(
+            "{{\"ok\":false,\"error\":\"{}\"}}",
+            json_escape(&e)
+        )),
     }
 }
