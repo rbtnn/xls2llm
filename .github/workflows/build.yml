@@ -9,10 +9,7 @@ on:
   workflow_dispatch:
 
 env:
-  DOTNET_VERSION: '10.0.x'
-  DOTNET_NOLOGO: 'true'
-  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
-  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 'true'
+  CARGO_TERM_COLOR: always
 
 jobs:
   test:
@@ -26,57 +23,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
-
-      - name: Restore
-        run: dotnet restore tests/xls2llm-tests.csproj
-
-      - name: Check formatting
-        run: dotnet format xls2llm.csproj --verify-no-changes --verbosity diagnostic
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Test
-        run: dotnet test tests/xls2llm-tests.csproj -c Release --no-restore
-             --logger "trx;LogFileName=results.trx"
-             --results-directory TestResults
-
-      - name: Upload test results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-results-${{ matrix.os }}
-          path: TestResults/*.trx
-          if-no-files-found: ignore
+        run: cargo test --manifest-path rust/Cargo.toml --locked
 
   build:
     name: build (win-x64)
     needs: [test]
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Publish
-        run: >
-          dotnet publish xls2llm.csproj
-          -c Release
-          -r win-x64
-          --self-contained
-          -p:PublishSingleFile=true
-          -o dist
+      - name: Build
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --manifest-path rust/Cargo.toml --locked
 
       - name: Package
-        shell: bash
+        shell: pwsh
         run: |
-          cd dist
-          zip -q ../xls2llm-win-x64.zip xls2llm.exe
+          Compress-Archive -Path rust\target\release\xls2llm.exe -DestinationPath xls2llm-win-x64.zip -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

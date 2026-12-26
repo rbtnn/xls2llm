@@ -1,66 +1,51 @@
-# xls2llm-rs — Rust reimplementation of xls2llm
+# xls2llm — Rust CLI
 
-A small CLI that reads `.xlsx` / `.xlsm` / `.xlsb` / `.xls` and emits JSON/NDJSON
-for `jq`. It uses [`calamine`](https://crates.io/crates/calamine) for parsing and
-`serde_json` for output.
+`.xlsx` / `.xlsm` / `.xlsb` / `.xls` を、LLM が読むための Markdown 1ファイルへ変換します。JSON/NDJSON や `jq` 向けの出力は行いません。
 
-## Build
-
-Native (Windows / Linux / macOS):
+## ビルド
 
 ```bash
-cargo build --release
+cargo build --release --locked
+cargo test --release --locked
 ```
 
-Windows cross-build from Alpine (what was used for the checked-in `xls2llm-rs.exe`):
+Linux / macOS では `target/release/xls2llm`、Windows では `target\release\xls2llm.exe` が生成されます。
 
-```bash
-apk add mingw-w64-gcc
-rustup target add x86_64-pc-windows-gnu
-cargo build --release --target x86_64-pc-windows-gnu
-```
-
-The resulting binary is
-`target/x86_64-pc-windows-gnu/release/xls2llm-rs.exe` (or `target/release/xls2llm-rs`).
-
-## Usage
+## 使い方
 
 ```text
-xls2llm-rs sheets <file>
-xls2llm-rs cells  <file> [--sheet NAME] [--range A1:C10|NAME] [--json] [--formulas] [--all] [--text] [--limit N]
-xls2llm-rs names  <file> [--json]
-xls2llm-rs vba    <file> [--json]
-xls2llm-rs info   <file>
+xls2llm <file> [options]
+
+  -o, --output FILE     Markdown の保存先（省略時は標準出力）
+  --sheet NAME          シートを限定
+  --range A1:D20|NAME   範囲を限定（F:H などの全列参照も可）
+  --max-rows N          グリッド行数の上限（既定 500）
+  --max-cols N          グリッド列数の上限（既定 100）
+  --no-vba              VBA セクションを省略
+  --no-formulas         数式を省略
+  -V, --version
+  -h, --help
 ```
 
-Examples:
+例:
 
 ```bash
-xls2llm-rs cells book.xlsx --formulas --json
-xls2llm-rs cells book.xlsb --range A1:C10 --json
-xls2llm-rs cells book.xls  --sheet Sheet1 --text
-xls2llm-rs names book.xlsx --json
-xls2llm-rs vba   book.xlsm --json
-xls2llm-rs info  book.xls
+cargo run --release -- book.xlsm
+cargo run --release -- book.xlsm -o book.md
+cargo run --release -- book.xlsm --sheet Sheet1 --range A1:F200
 ```
 
-## Differences from the C# version
+## 出力
 
-- `--text` only emits the raw value as text; Excel `numFmt` formatting is not
-  implemented in this version.
-- `names` always reports `scope:"workbook"` because `calamine` does not expose
-  local-sheet scope / hidden / comment metadata.
-- `vba` modules contain `name` and `code` only (no `kind`, `stream`, `offset`,
-  `readonly`, `private`).
-- `calamine`'s `.xls` formula decompiler can emit `$USM$` for some 3D references;
-  `.xlsb` external-workbook references may appear as `EXTERNAL_WB_NAME`.
-- Values are emitted as JSON numbers (e.g. `1.0`) rather than the C# version's
-  compact integers (`1`); both are valid JSON.
-- `--limit N` stops after N emitted cells. The C# version stops reading early;
-  this Rust version still parses the whole sheet via `calamine` and only limits
-  the output.
+- YAML front matter（`format: xls2llm/v1`）
+- シートごとの TSV グリッド
+- 数式セルの数式とキャッシュ値
+- 名前定義
+- VBA モジュールのソースコードと参照設定
+- 警告
 
-## Benchmark
+## 制限
 
-`../bench.ps1` compares this binary with the C# `xls2llm.exe` and an Excel COM reader.
-See the top-level `README.md` for results.
+- 読み取り専用です。VBA の書き戻しはしません。
+- VBA のコードページ、モジュール種別、フォーム、保護・署名の情報は `calamine` から取得できません。
+- `numFmt` による表示文字列、コメント、結合セル、テーブル、入力規則、図形、ピボット、グラフは未実装です。

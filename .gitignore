@@ -3,20 +3,5 @@ rust/target/
 *.user
 .DS_Store
 Thumbs.db
-
-tests/EvalTests.exe
-tests/out.txt
-tests/err.txt
 tests/__pycache__/
-
-# .NET build outputs
-bin/
-obj/
-dist/
-TestResults/
-*.trx
-*.pdb
 xls2llm.exe
-tests/EvalTests.exe
-tests/out.txt
-tests/err.txt
