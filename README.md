@@ -10,8 +10,8 @@ Rust stable と Cargo を使用します。
 
 ```bash
 cd rust
-cargo build --release --locked
-cargo test --release --locked
+cargo build --release --locked -p xls2llm
+cargo test --workspace --release --locked
 ```
 
 Windows では `rust\target\release\xls2llm.exe` が生成されます。GitHub Actions の `v*` タグでは Windows 向け Release（`xls2llm-win-x64.zip`）を作成します。
@@ -125,13 +125,43 @@ Option Explicit
 - セルのコメント、結合セル、テーブル、入力規則、図形、ピボット、グラフは未実装です。
 - `-e` による数式評価はありません。
 
+## WebAssembly / 他プロジェクトからの利用
+
+コアは `crates/core`、CLI は `crates/cli`、WebAssembly は `crates/wasm` に分かれています。
+
+```bash
+rustup target add wasm32-unknown-unknown
+./rust/build-wasm.sh
+```
+
+生成物:
+
+```text
+rust/crates/wasm/pkg/
+├── xls2llm.js
+├── xls2llm_wasm.wasm
+└── package.json
+```
+
+ブラウザでの使用例:
+
+```javascript
+import { createXls2Llm } from './xls2llm.js';
+
+const core = await createXls2Llm(); // xls2llm_wasm.wasm を読み込む
+const controls = core.readFormControls(new Uint8Array(buf));
+const markdown = core.renderMarkdown(new Uint8Array(buf));
+```
+
+`msd-document-validator` では、まず `.xls` のラジオボタン読み取りを `readFormControls` に置き換え、既存の `radio_reader.js` はフォールバックとして残しています。
+
 ## テストとサンプル
 
 ```bash
-cargo test --manifest-path rust/Cargo.toml
+cargo test --workspace --manifest-path rust/Cargo.toml
 ```
 
-`rust/src/main.rs` の単体テストは `tests/fixtures/` の Excel ファイルを使用します。
+`crates/core` の単体テストは `tests/fixtures/` の Excel ファイルを使用します。
 
 `samples/` に 20,000 行 × 30 列のサンプルがあります。
 
@@ -140,9 +170,13 @@ cargo test --manifest-path rust/Cargo.toml
 ```
 xls2llm/
 ├── rust/
-│   ├── Cargo.toml
+│   ├── Cargo.toml          # workspace
 │   ├── Cargo.lock
-│   ├── src/main.rs
+│   ├── crates/
+│   │   ├── core/           # workbook / Markdown / XLS forms
+│   │   ├── cli/            # xls2llm コマンド
+│   │   └── wasm/           # WebAssembly 出力
+│   ├── build-wasm.sh
 │   └── README.md
 ├── tests/
 │   ├── fixtures/

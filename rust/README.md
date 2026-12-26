@@ -5,8 +5,8 @@
 ## ビルド
 
 ```bash
-cargo build --release --locked
-cargo test --release --locked
+cargo build --release --locked -p xls2llm
+cargo test --workspace --release --locked
 ```
 
 Linux / macOS では `target/release/xls2llm`、Windows では `target\release\xls2llm.exe` が生成されます。
@@ -33,6 +33,30 @@ xls2llm <file> [options]
 cargo run --release -- book.xlsm
 cargo run --release -- book.xlsm -o book.md
 cargo run --release -- book.xlsm --sheet Sheet1 --range A1:F200
+```
+
+## 構成
+
+```text
+crates/core   … バイト列を読み、モデル・Markdown・XLS フォームコントロールを生成
+crates/cli    … xls2llm コマンド
+crates/wasm   … WebAssembly (cdylib)。wasm-bindgen なしの小さな JS ラッパー付き
+```
+
+WebAssembly:
+
+```bash
+rustup target add wasm32-unknown-unknown
+./build-wasm.sh
+# crates/wasm/pkg/xls2llm.js
+# crates/wasm/pkg/xls2llm_wasm.wasm
+```
+
+```javascript
+import { createXls2Llm } from './pkg/xls2llm.js';
+const core = await createXls2Llm();
+const controls = core.readFormControls(bytes);
+const markdown = core.renderMarkdown(bytes);
 ```
 
 ## 出力

@@ -1,0 +1,11 @@
+[package]
+name = "xls2llm"
+version = "0.3.0"
+edition = "2021"
+
+[[bin]]
+name = "xls2llm"
+path = "src/main.rs"
+
+[dependencies]
+xls2llm-core = { path = "../core" }

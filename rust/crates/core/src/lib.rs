@@ -1,33 +1,23 @@
-use calamine::{open_workbook_auto, Data, Reader, SheetType, SheetVisible};
-use std::env;
+use calamine::{open_workbook_auto_from_rs, Data, Reader, SheetType, SheetVisible};
 use std::fmt::Write as FmtWrite;
-use std::fs;
-use std::io::Write as IoWrite;
-use std::path::Path;
-use std::process::exit;
 
-mod xls_forms;
+pub mod xls_forms;
 
-const VERSION: &str = "xls2llm 0.2.1";
 const DEFAULT_MAX_ROWS: usize = 500;
 const DEFAULT_MAX_COLS: usize = 100;
 
-struct Options {
-    input: Option<String>,
-    output: Option<String>,
-    sheet: Option<String>,
-    range: Option<String>,
-    max_rows: usize,
-    max_cols: usize,
-    include_vba: bool,
-    include_formulas: bool,
+pub struct Options {
+    pub sheet: Option<String>,
+    pub range: Option<String>,
+    pub max_rows: usize,
+    pub max_cols: usize,
+    pub include_vba: bool,
+    pub include_formulas: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Options {
-            input: None,
-            output: None,
             sheet: None,
             range: None,
             max_rows: DEFAULT_MAX_ROWS,
@@ -38,132 +28,17 @@ impl Default for Options {
     }
 }
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        usage();
-        exit(2);
-    }
-
-    let mut opts = Options::default();
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "-h" | "--help" => {
-                usage();
-                return;
-            }
-            "-V" | "--version" => {
-                println!("{}", VERSION);
-                return;
-            }
-            "-o" | "--output" => {
-                i += 1;
-                match args.get(i) {
-                    Some(v) => opts.output = Some(v.clone()),
-                    None => fail(2, "--output needs a value"),
-                }
-            }
-            "--sheet" => {
-                i += 1;
-                match args.get(i) {
-                    Some(v) => opts.sheet = Some(v.clone()),
-                    None => fail(2, "--sheet needs a value"),
-                }
-            }
-            "--range" => {
-                i += 1;
-                match args.get(i) {
-                    Some(v) => opts.range = Some(v.clone()),
-                    None => fail(2, "--range needs a value"),
-                }
-            }
-            "--max-rows" => {
-                i += 1;
-                match args.get(i).and_then(|s| s.parse::<usize>().ok()) {
-                    Some(n) if n > 0 => opts.max_rows = n,
-                    _ => fail(2, "--max-rows needs a positive integer"),
-                }
-            }
-            "--max-cols" => {
-                i += 1;
-                match args.get(i).and_then(|s| s.parse::<usize>().ok()) {
-                    Some(n) if n > 0 => opts.max_cols = n,
-                    _ => fail(2, "--max-cols needs a positive integer"),
-                }
-            }
-            "--no-vba" => opts.include_vba = false,
-            "--no-formulas" => opts.include_formulas = false,
-            _ if a.starts_with('-') => fail(2, &format!("unknown option: {}", a)),
-            _ => {
-                if opts.input.is_none() {
-                    opts.input = Some(a.to_string());
-                } else {
-                    fail(2, &format!("unexpected argument: {}", a));
-                }
-            }
-        }
-        i += 1;
-    }
-
-    let input = match opts.input.clone() {
-        Some(v) => v,
-        None => fail(2, "missing input file"),
+pub fn render_workbook(
+    bytes: &[u8],
+    file_name: &str,
+    opts: &Options,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))?;
+    let file_name = if file_name.is_empty() {
+        "workbook"
+    } else {
+        file_name
     };
-
-    match render_workbook(&input, &opts) {
-        Ok(markdown) => {
-            let bytes = markdown.as_bytes();
-            let result = match opts.output.as_deref() {
-                Some("-") | None => std::io::stdout().write_all(bytes),
-                Some(path) => fs::write(path, bytes),
-            };
-            if let Err(e) = result {
-                eprintln!("xls2llm: {}", e);
-                exit(1);
-            }
-        }
-        Err(e) => {
-            eprintln!("xls2llm: {}", e);
-            exit(1);
-        }
-    }
-}
-
-fn fail(code: i32, msg: &str) -> ! {
-    eprintln!("xls2llm: {}", msg);
-    exit(code);
-}
-
-fn usage() {
-    eprintln!("{}", VERSION);
-    eprintln!("usage: xls2llm <file.xlsx|file.xlsm|file.xlsb|file.xls> [options]");
-    eprintln!();
-    eprintln!("  -o, --output FILE     write Markdown to FILE (default: stdout)");
-    eprintln!("  --sheet NAME          only this sheet");
-    eprintln!("  --range A1:D20|NAME   only this rectangle (or a defined name)");
-    eprintln!(
-        "  --max-rows N          limit grid rows (default: {})",
-        DEFAULT_MAX_ROWS
-    );
-    eprintln!(
-        "  --max-cols N          limit grid columns (default: {})",
-        DEFAULT_MAX_COLS
-    );
-    eprintln!("  --no-vba              omit the VBA section");
-    eprintln!("  --no-formulas         omit formulas (show cached values only)");
-    eprintln!("  -V, --version         show version");
-    eprintln!("  -h, --help            show this help");
-}
-
-fn render_workbook(file: &str, opts: &Options) -> Result<String, Box<dyn std::error::Error>> {
-    let mut wb = open_workbook_auto(file)?;
-
-    let file_name = Path::new(file)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(file);
     let sheets_meta: Vec<(String, SheetType, SheetVisible)> = wb
         .sheets_metadata()
         .iter()
@@ -249,8 +124,8 @@ fn render_workbook(file: &str, opts: &Options) -> Result<String, Box<dyn std::er
         warnings.push(format!("VBA project could not be read: {}", e));
     }
 
-    let form_controls = if xls_forms::is_xls_cfb(file) {
-        match xls_forms::read_xls_form_controls(file) {
+    let form_controls = if xls_forms::is_xls_cfb_bytes(bytes) {
+        match xls_forms::read_xls_form_controls_bytes(bytes) {
             Ok(v) => v,
             Err(e) => {
                 warnings.push(format!("XLS form controls could not be read: {}", e));
@@ -697,13 +572,22 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> String {
-        format!("{}/../tests/fixtures/{}", env!("CARGO_MANIFEST_DIR"), name)
+        format!(
+            "{}/../../../tests/fixtures/{}",
+            env!("CARGO_MANIFEST_DIR"),
+            name
+        )
     }
 
     #[test]
     fn renders_single_markdown_document() {
         let opts = Options::default();
-        let md = render_workbook(&fixture("eval.xlsx"), &opts).unwrap();
+        let md = render_workbook(
+            &std::fs::read(fixture("eval.xlsx")).unwrap(),
+            "eval.xlsx",
+            &opts,
+        )
+        .unwrap();
         assert!(md.starts_with("---\nformat: xls2llm/v1\n"));
         assert!(md.contains("# Workbook: eval.xlsx"));
         assert!(md.contains("## Sheet: Data"));
@@ -718,7 +602,12 @@ mod tests {
         let mut opts = Options::default();
         opts.sheet = Some("Data".to_string());
         opts.range = Some("A1:B2".to_string());
-        let md = render_workbook(&fixture("eval.xlsx"), &opts).unwrap();
+        let md = render_workbook(
+            &std::fs::read(fixture("eval.xlsx")).unwrap(),
+            "eval.xlsx",
+            &opts,
+        )
+        .unwrap();
         assert!(md.contains("## Sheet: Data"));
         assert!(!md.contains("## Sheet: Other"));
         assert!(md.contains("A1:B2"));
@@ -726,7 +615,9 @@ mod tests {
 
     #[test]
     fn reads_xls_without_form_controls() {
-        let controls = xls_forms::read_xls_form_controls(&fixture("eval.xls")).unwrap();
+        let controls =
+            xls_forms::read_xls_form_controls_bytes(&std::fs::read(fixture("eval.xls")).unwrap())
+                .unwrap();
         assert!(controls.is_empty());
     }
 
@@ -735,7 +626,12 @@ mod tests {
         let mut opts = Options::default();
         opts.sheet = Some("シート".to_string());
         opts.range = Some("$F:$H".to_string());
-        let md = render_workbook(&fixture("fullcol.xlsx"), &opts).unwrap();
+        let md = render_workbook(
+            &std::fs::read(fixture("fullcol.xlsx")).unwrap(),
+            "fullcol.xlsx",
+            &opts,
+        )
+        .unwrap();
         assert!(md.contains("## Sheet: シート"));
         assert!(md.contains("key\tname\tvalue"));
         assert!(md.contains("Alice"));

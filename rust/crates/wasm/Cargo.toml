@@ -1,0 +1,10 @@
+[package]
+name = "xls2llm-wasm"
+version = "0.3.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+xls2llm-core = { path = "../core" }

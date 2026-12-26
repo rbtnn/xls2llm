@@ -1,0 +1,105 @@
+use std::slice;
+use xls2llm_core::xls_forms::{form_type_name, read_xls_form_controls_bytes};
+use xls2llm_core::{render_workbook, Options};
+
+fn pack_string(s: String) -> u64 {
+    let mut bytes = s.into_bytes().into_boxed_slice();
+    let len = bytes.len();
+    let ptr = bytes.as_mut_ptr();
+    std::mem::forget(bytes);
+    ((ptr as u64) << 32) | (len as u64 & 0xFFFF_FFFF)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[no_mangle]
+pub extern "C" fn xls2llm_alloc(len: usize) -> *mut u8 {
+    let mut v = vec![0u8; len];
+    let boxed = v.as_mut_slice().to_vec().into_boxed_slice();
+    Box::into_raw(boxed) as *mut u8
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn xls2llm_free(ptr: *mut u8, len: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    let slice = std::ptr::slice_from_raw_parts_mut(ptr, len);
+    drop(Box::from_raw(slice));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn xls2llm_free_result(ptr: *mut u8, len: usize) {
+    xls2llm_free(ptr, len);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn xls2llm_render_markdown(ptr: *const u8, len: usize) -> u64 {
+    let data = if len == 0 || ptr.is_null() {
+        &[][..]
+    } else {
+        slice::from_raw_parts(ptr, len)
+    };
+    match render_workbook(data, "", &Options::default()) {
+        Ok(md) => pack_string(md),
+        Err(e) => pack_string(format!("{{\"error\":\"{}\"}}", json_escape(&e.to_string()))),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn xls2llm_read_form_controls(ptr: *const u8, len: usize) -> u64 {
+    let data = if len == 0 || ptr.is_null() {
+        &[][..]
+    } else {
+        slice::from_raw_parts(ptr, len)
+    };
+    match read_xls_form_controls_bytes(data) {
+        Ok(controls) => {
+            let mut out = String::from("[");
+            for (i, c) in controls.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"sheet\":\"");
+                out.push_str(&json_escape(&c.sheet));
+                out.push_str("\",\"objectId\":");
+                out.push_str(&c.object_id.to_string());
+                out.push_str(",\"objectType\":");
+                out.push_str(&c.object_type.to_string());
+                out.push_str(",\"kind\":\"");
+                out.push_str(&json_escape(&form_type_name(c.object_type)));
+                out.push_str("\",\"optionIndex\":");
+                match c.option_index {
+                    Some(v) => out.push_str(&v.to_string()),
+                    None => out.push_str("null"),
+                }
+                out.push_str(",\"checked\":");
+                match c.checked {
+                    Some(true) => out.push_str("true"),
+                    Some(false) => out.push_str("false"),
+                    None => out.push_str("null"),
+                }
+                out.push('}');
+            }
+            out.push(']');
+            pack_string(out)
+        }
+        Err(e) => pack_string(format!("{{\"error\":\"{}\"}}", json_escape(&e))),
+    }
+}

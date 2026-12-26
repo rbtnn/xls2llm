@@ -1,6 +1,3 @@
-use std::fs::File;
-use std::io::Read;
-
 const FREE: u32 = 0xFFFF_FFFF;
 const END: u32 = 0xFFFF_FFFE;
 const FATSECT: u32 = 0xFFFF_FFFD;
@@ -15,16 +12,8 @@ pub struct XlsFormControl {
     pub checked: Option<bool>,
 }
 
-pub fn is_xls_cfb(path: &str) -> bool {
-    let mut f = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut head = [0u8; 8];
-    if f.read_exact(&mut head).is_err() {
-        return false;
-    }
-    head == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+pub fn is_xls_cfb_bytes(data: &[u8]) -> bool {
+    data.len() >= 8 && data[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
 }
 
 fn u16le(b: &[u8], pos: usize) -> Option<u16> {
@@ -122,8 +111,7 @@ fn read_mini_chain(
 }
 
 impl Cfb {
-    fn open(path: &str) -> Result<Cfb, String> {
-        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    fn open(data: &[u8]) -> Result<Cfb, String> {
         if data.len() < 512
             || data[0] != 0xD0
             || data[1] != 0xCF
@@ -244,7 +232,7 @@ impl Cfb {
         }
 
         Ok(Cfb {
-            data,
+            data: data.to_vec(),
             sector_size,
             mini_sector_size,
             mini_cutoff,
@@ -394,8 +382,8 @@ pub fn parse_sheet_controls(sheet: &str, wb: &[u8], offset: u32) -> Vec<XlsFormC
     out
 }
 
-pub fn read_xls_form_controls(path: &str) -> Result<Vec<XlsFormControl>, String> {
-    let cfb = Cfb::open(path)?;
+pub fn read_xls_form_controls_bytes(data: &[u8]) -> Result<Vec<XlsFormControl>, String> {
+    let cfb = Cfb::open(data)?;
     let wb = cfb.stream(&["Workbook", "Book"])?;
     let sheets = parse_boundsheets(&wb);
     let mut out = Vec::new();

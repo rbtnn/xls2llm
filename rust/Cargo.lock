@@ -296,9 +296,23 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "xls2llm"
-version = "0.2.1"
+version = "0.3.0"
+dependencies = [
+ "xls2llm-core",
+]
+
+[[package]]
+name = "xls2llm-core"
+version = "0.3.0"
 dependencies = [
  "calamine",
+]
+
+[[package]]
+name = "xls2llm-wasm"
+version = "0.3.0"
+dependencies = [
+ "xls2llm-core",
 ]
 
 [[package]]

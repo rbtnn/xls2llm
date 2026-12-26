@@ -26,7 +26,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Test
-        run: cargo test --manifest-path rust/Cargo.toml --locked
+        run: cargo test --workspace --manifest-path rust/Cargo.toml --locked
 
   build:
     name: build (win-x64)
@@ -41,7 +41,7 @@ jobs:
       - name: Build
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --manifest-path rust/Cargo.toml --locked
+        run: cargo build --release --manifest-path rust/Cargo.toml --locked -p xls2llm
 
       - name: Package
         shell: pwsh
@@ -55,9 +55,36 @@ jobs:
           path: xls2llm-win-x64.zip
           if-no-files-found: error
 
+  wasm:
+    name: wasm
+    needs: [test]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build wasm
+        run: ./rust/build-wasm.sh
+
+      - name: Package wasm
+        run: |
+          cd rust/crates/wasm/pkg
+          zip -q ../../../xls2llm-wasm.zip xls2llm.js xls2llm_wasm.wasm package.json
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xls2llm-wasm
+          path: rust/xls2llm-wasm.zip
+          if-no-files-found: error
+
   release:
     name: release
-    needs: [build]
+    needs: [build, wasm]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
