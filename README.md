@@ -118,8 +118,7 @@ Option Explicit
 
 - **読み取り専用**です。VBA やセルの書き戻しは行いません。
 - VBA の展開とコード取得には `calamine`（BIFF8 の UTF-16 `PtgStr` 長さ計算を修正したローカルパッチ）を使用します。
-  - モジュール種別（標準 / クラス / ドキュメント / フォーム）の詳細は取得できません。
-  - VBA のコードページ、`ThisWorkbook` とシートの対応、フォームのコントロール情報は取得できません。
+  - モジュール種別は `standard` / `class/document/form` の粒度で取得します。`ThisWorkbook` とシートの完全な対応、フォームのコントロール情報は未取得です。
   - パスワード保護・デジタル署名の検出は未実装です。
 - セルの表示形式（`numFmt`）による表示文字列は未実装です。グリッドには生の値または数式を出します。
 - `.xls` のフォームコントロールは BIFF8 の `OBJ` レコードから読みます。OptionButton のラベル文字列は汎用には取得しないため、連番と選択状態を出力します。
@@ -160,7 +159,7 @@ const markdown = core.renderMarkdown(new Uint8Array(buf));
 // workbook.definedNames, workbook.vba
 ```
 
-`msd-document-validator` では、まず `.xls` のラジオボタン読み取りを `readFormControls` に置き換え、既存の `radio_reader.js` はフォールバックとして残しています。
+`msd-document-validator` では `readFormControls` と `parseWorkbook` を利用しています。
 
 ## VBA 静的解析
 
