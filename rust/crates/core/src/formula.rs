@@ -184,6 +184,38 @@ struct RefNode {
     c2: u32,
 }
 
+impl RefNode {
+    /// 端点を正規化した参照（`A3:A1` → `A1:A3`、`2:1` → `1:2`）。
+    fn new(
+        sheet: Option<String>,
+        sheet2: Option<String>,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+    ) -> RefNode {
+        let (r1, r2) = norm_axis(r1, r2);
+        let (c1, c2) = norm_axis(c1, c2);
+        RefNode {
+            sheet,
+            sheet2,
+            r1,
+            c1,
+            r2,
+            c2,
+        }
+    }
+}
+
+/// 範囲の端点を小さい順に並べる（0 は無制限なので入れ替えない）。
+fn norm_axis(a: u32, b: u32) -> (u32, u32) {
+    if a == 0 || b == 0 || a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
     Num(f64),
@@ -573,14 +605,7 @@ impl Parser {
                 if let Some((r1, r2)) = full_row {
                     self.advance();
                     self.advance();
-                    return Ok(Node::Ref(RefNode {
-                        sheet: None,
-                        sheet2: None,
-                        r1,
-                        c1: 0,
-                        r2,
-                        c2: 0,
-                    }));
+                    return Ok(Node::Ref(RefNode::new(None, None, r1, 0, r2, 0)));
                 }
                 if n.is_finite() {
                     Ok(Node::Lit(Value::Number(n)))
@@ -673,14 +698,7 @@ impl Parser {
                         if let Tok::Word(w2) = self.current().clone() {
                             if let Some(c2) = parse_col(&w2) {
                                 self.advance();
-                                return Ok(Node::Ref(RefNode {
-                                    sheet: None,
-                                    sheet2: None,
-                                    r1: 0,
-                                    c1: c,
-                                    r2: 0,
-                                    c2,
-                                }));
+                                return Ok(Node::Ref(RefNode::new(None, None, 0, c, 0, c2)));
                             }
                         }
                     }
@@ -767,14 +785,7 @@ impl Parser {
             .ok_or_else(|| "expected range end".to_string())?;
         self.advance();
         self.advance();
-        Ok(Node::Ref(RefNode {
-            sheet,
-            sheet2,
-            r1,
-            c1: 0,
-            r2,
-            c2: 0,
-        }))
+        Ok(Node::Ref(RefNode::new(sheet, sheet2, r1, 0, r2, 0)))
     }
     /// 現在位置が `: シート2 !` なら終了シート名を返す。
     fn three_d_sheet_end(&self) -> Option<String> {
@@ -881,14 +892,7 @@ impl Parser {
                 if let Tok::Word(w2) = self.current().clone() {
                     if let Some(c2) = parse_col(&w2) {
                         self.advance();
-                        return Ok(Node::Ref(RefNode {
-                            sheet,
-                            sheet2,
-                            r1: 0,
-                            c1: c,
-                            r2: 0,
-                            c2,
-                        }));
+                        return Ok(Node::Ref(RefNode::new(sheet, sheet2, 0, c, 0, c2)));
                     }
                 }
             }
@@ -912,23 +916,9 @@ impl Parser {
                 x => return Err(format!("expected range end, got {:?}", x)),
             };
             let (r2, c2) = parse_a1(&w2).ok_or_else(|| format!("bad range end: {}", w2))?;
-            return Ok(Node::Ref(RefNode {
-                sheet,
-                sheet2,
-                r1,
-                c1,
-                r2,
-                c2,
-            }));
+            return Ok(Node::Ref(RefNode::new(sheet, sheet2, r1, c1, r2, c2)));
         }
-        Ok(Node::Ref(RefNode {
-            sheet,
-            sheet2,
-            r1,
-            c1,
-            r2: r1,
-            c2: c1,
-        }))
+        Ok(Node::Ref(RefNode::new(sheet, sheet2, r1, c1, r1, c1)))
     }
 }
 
@@ -1998,7 +1988,7 @@ impl FormulaBook {
                             }
                         }
                     }
-                    Value::Error(e) => return Ok(Value::err(e)),
+                    // エラーセルは空白ではない（COUNTBLANK は 0 を返す）。
                     other => {
                         if !is_blank(other) {
                             non_blank += 1;
@@ -2121,19 +2111,35 @@ impl FormulaBook {
                 return Ok(Value::err(&code));
             }
         }
-        // 参照演算子や参照の定義名がエラー値そのものになった場合は、範囲内の
-        // エラー値（COUNT が無視する）とは区別して伝播する。
+        // 参照の解決エラー（無効な参照）と、参照先セルのエラー値・参照以外の
+        // 引数のエラーを区別して伝播する。
         if !inspects_errors {
-            for (i, v) in vals.iter().enumerate() {
-                if let Some(code) = v.scalar_error() {
-                    let ref_expr = match args.get(i) {
-                        Some(Node::Union(_)) | Some(Node::Intersect(_, _)) => true,
-                        Some(Node::Name(n)) => self.name_is_reference(n)?,
-                        _ => false,
-                    };
-                    if ref_expr {
-                        return Ok(Value::err(&code));
+            for (i, a) in args.iter().enumerate() {
+                let Some(v) = vals.get(i) else { continue };
+                let is_ref = match a {
+                    Node::Ref(_) | Node::Union(_) | Node::Intersect(_, _) => true,
+                    Node::Name(n) => self.name_is_reference(n)?,
+                    _ => false,
+                };
+                // 範囲（複数セル）のエラー値は集計側の規則に任せる。
+                let scalar_err = match v {
+                    Value::Range(_) => None,
+                    other => other.scalar_error(),
+                };
+                if is_ref {
+                    // 存在しないシートなど参照そのものが無効なら #REF!。
+                    if matches!(self.node_area(a, sheet)?, AreaResult::InvalidRef) {
+                        return Ok(Value::err("#REF!"));
                     }
+                    // 単一セル参照のエラーは「セルのエラー値」なので集計側に任せる。
+                    if !matches!(a, Node::Ref(_)) {
+                        if let Some(code) = scalar_err {
+                            return Ok(Value::err(&code));
+                        }
+                    }
+                } else if let Some(code) = scalar_err {
+                    // 参照ではない引数のエラー（#REF! リテラルや定数名など）は伝播。
+                    return Ok(Value::err(&code));
                 }
             }
         }
@@ -2654,6 +2660,38 @@ fn cmp_fold(a: &str, b: &str) -> std::cmp::Ordering {
     a.chars().map(fold_char).cmp(b.chars().map(fold_char))
 }
 
+/// 条件集計で使う範囲の座標ビュー（範囲外は `None` = 空白）。
+struct Grid<'a>(&'a Value);
+
+impl<'a> Grid<'a> {
+    fn rows(&self) -> usize {
+        match self.0 {
+            Value::Range(rows) => rows.len(),
+            _ => 1,
+        }
+    }
+
+    fn width(&self) -> usize {
+        match self.0 {
+            Value::Range(rows) => rows.iter().map(|r| r.len()).max().unwrap_or(0),
+            _ => 1,
+        }
+    }
+
+    fn get(&self, r: usize, c: usize) -> Option<&'a Value> {
+        match self.0 {
+            Value::Range(rows) => rows.get(r).and_then(|row| row.get(c)),
+            other => {
+                if r == 0 && c == 0 {
+                    Some(other)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// `SUMIF` / `SUMIFS` / `COUNTIF` / `COUNTIFS` / `AVERAGEIF` / `AVERAGEIFS`
 fn conditional(
     name: &str,
@@ -2730,67 +2768,81 @@ fn conditional(
         .sum::<u64>()
         + target_idx.map(|t| range_cell_count(&vals[t])).unwrap_or(0);
     charge(expanded, total, limit)?;
-    let cells: Vec<Vec<&Value>> = pairs
+    // 各範囲を座標で参照する（実体の幅が違っても同じ座標同士を照合する）。
+    let grids: Vec<Grid> = pairs.iter().map(|&(ri, _)| Grid(&vals[ri])).collect();
+    let target_grid = target_idx.map(|t| Grid(&vals[t]));
+    let scan_rows = grids
         .iter()
-        .map(|&(ri, _)| flatten_cells(&vals[ri]))
-        .collect();
-    let target_cells = target_idx.map(|t| flatten_cells(&vals[t]));
-    // 使用済みの範囲を走査する。全列・全行参照の未使用セルは空白として扱う。
-    let n = cells
-        .iter()
-        .map(|c| c.len())
-        .chain(target_cells.iter().map(|t| t.len()))
+        .map(|g| g.rows())
+        .chain(target_grid.iter().map(|g| g.rows()))
         .max()
-        .unwrap_or(0)
-        .min(logical_cells as usize);
+        .unwrap_or(0);
+    let scan_cols = grids
+        .iter()
+        .map(|g| g.width())
+        .chain(target_grid.iter().map(|g| g.width()))
+        .max()
+        .unwrap_or(0);
+    // 走査範囲は論理形状の内側に収まる（u64 で比べてから usize にする）。
+    let scan_rows = (scan_rows as u64).min(first.0) as usize;
+    let scan_cols = (scan_cols as u64).min(first.1) as usize;
+    let scan_cells = scan_rows as u64 * scan_cols as u64;
     // 条件は一度だけ解析する（ワイルドカードは演算子を除いた部分で作る）。
     let criteria: Vec<Criterion> = pairs
         .iter()
         .map(|&(_, ci)| Criterion::new(&vals[ci]))
         .collect();
     let blank = Value::Empty;
-    fn cell_at<'a>(c: &'a [&'a Value], i: usize, blank: &'a Value) -> &'a Value {
-        if i < c.len() {
-            c[i]
-        } else {
-            blank
-        }
-    }
-    // 未使用セル（空白）にも一致する条件なら、残りのセルをまとめて数える。
-    let blank_matches = criteria.iter().all(|c| c.matches(&blank));
+    // 空白セルの照合結果は条件ごとに 1 回だけ求める。
+    let blank_ok: Vec<bool> = criteria.iter().map(|c| c.matches(&blank)).collect();
+    let all_blank_match = blank_ok.iter().all(|&b| b);
     let mut count = 0usize;
     let mut sum = 0.0f64;
     let mut nums = 0usize;
-    if blank_matches && logical_cells > n as u64 {
-        charge(expanded, logical_cells, limit)?;
+    if all_blank_match && logical_cells > scan_cells {
+        // 走査範囲の外はすべて空白なので、まとめて数える。
+        let rest = logical_cells - scan_cells;
+        charge(expanded, rest, limit)?;
         if matches!(name, "COUNTIF" | "COUNTIFS") {
-            count += (logical_cells - n as u64) as usize;
+            count += rest as usize;
         }
     }
-    for i in 0..n {
-        let mut ok = true;
-        for (k, crit) in criteria.iter().enumerate() {
-            let cell = cell_at(&cells[k], i, &blank);
-            // 照合ステップを予算に課金する。
-            charge(expanded, crit.steps(cell), limit)?;
-            if !crit.matches(cell) {
-                ok = false;
-                break;
-            }
-        }
-        if !ok {
-            continue;
-        }
-        match &target_cells {
-            None => count += 1,
-            Some(t) => match cell_at(t, i, &blank).scalar() {
-                Value::Error(e) => return Err(e.clone()),
-                Value::Number(x) => {
-                    sum += x;
-                    nums += 1;
+    for r in 0..scan_rows {
+        for c in 0..scan_cols {
+            let mut ok = true;
+            for (k, crit) in criteria.iter().enumerate() {
+                // 照合 1 回につき最低 1 ステップを予算に計上する。
+                charge(expanded, 1, limit)?;
+                let matched = match grids[k].get(r, c) {
+                    Some(cell) => {
+                        let steps = crit.steps(cell);
+                        if steps > 1 {
+                            charge(expanded, steps - 1, limit)?;
+                        }
+                        crit.matches(cell)
+                    }
+                    // 実体範囲の外は空白（照合結果は再利用する）。
+                    None => blank_ok[k],
+                };
+                if !matched {
+                    ok = false;
+                    break;
                 }
-                _ => {}
-            },
+            }
+            if !ok {
+                continue;
+            }
+            match &target_grid {
+                None => count += 1,
+                Some(t) => match t.get(r, c).unwrap_or(&blank).scalar() {
+                    Value::Error(e) => return Err(e.clone()),
+                    Value::Number(x) => {
+                        sum += x;
+                        nums += 1;
+                    }
+                    _ => {}
+                },
+            }
         }
     }
     Ok(match name {
@@ -3573,14 +3625,24 @@ fn text(name: &str, vals: &[Value], expanded: &mut u64, limit: u64) -> Result<Va
             if vals.len() < 2 {
                 return Ok(Value::err("#VALUE!"));
             }
-            let needle = vals[0].to_text();
-            let hay = vals[1].to_text();
-            // 文字列のコピーと走査（前処理）を予算に計上する。
-            charge(
-                expanded,
-                hay.chars().count() as u64 + needle.chars().count() as u64,
-                limit,
-            )?;
+            // テキストは借用したまま、コピー・走査の前にバイト長で予算へ計上する。
+            let n_owned;
+            let needle: &str = match vals[0].scalar() {
+                Value::Text(t) => t.as_str(),
+                other => {
+                    n_owned = other.to_text();
+                    n_owned.as_str()
+                }
+            };
+            let h_owned;
+            let hay: &str = match vals[1].scalar() {
+                Value::Text(t) => t.as_str(),
+                other => {
+                    h_owned = other.to_text();
+                    h_owned.as_str()
+                }
+            };
+            charge(expanded, hay.len() as u64 + needle.len() as u64, limit)?;
             let start_f = if vals.len() >= 3 {
                 vals[2].to_number()?
             } else {
@@ -3601,14 +3663,13 @@ fn text(name: &str, vals: &[Value], expanded: &mut u64, limit: u64) -> Result<Va
                 } else {
                     let byte_start: usize = hay_chars[..start].iter().map(|c| c.len_utf8()).sum();
                     hay[byte_start..]
-                        .find(needle.as_str())
+                        .find(needle)
                         .map(|off| start + hay[byte_start..byte_start + off].chars().count())
                 }
             } else {
                 // SEARCH: 開始位置より後ろだけを対象に、大文字小文字を無視して
                 // ワイルドカード（* ? ~）で探す（DP のステップ数も予算に計上）。
-                search_wildcard(&needle, &hay_chars[start..], 0, expanded, limit)?
-                    .map(|i| start + i)
+                search_wildcard(needle, &hay_chars[start..], 0, expanded, limit)?.map(|i| start + i)
             };
             match pos {
                 Some(i) => Ok(Value::Number((i + 1) as f64)),
@@ -5711,6 +5772,110 @@ mod tests {
                 .unwrap()
                 .to_display(),
             "#VALUE!"
+        );
+    }
+
+    #[test]
+    fn review_round5_fixes() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        // 参照先セルのエラー値と、参照自体のエラーを区別する
+        assert_eq!(eval("=COUNT((F2,A1))"), "1");
+        assert_eq!(eval("=COUNTBLANK(F2)"), "0");
+        assert_eq!(eval("=COUNT(Missing!A1)"), "#REF!");
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.names
+            .insert("BROKEN".to_string(), "=#REF!".to_string());
+        assert_eq!(
+            book.eval(Some("Data"), "=COUNT(BROKEN)")
+                .unwrap()
+                .to_display(),
+            "#REF!"
+        );
+        // 逆順の範囲は端点を正規化する
+        assert_eq!(eval("=COUNTBLANK(2:1)"), eval("=COUNTBLANK(1:2)"));
+        assert_eq!(eval("=COUNTBLANK(1:2)"), "32746");
+        assert_eq!(eval("=SUM(A3:A1)"), "6");
+        // 全列参照でも走査範囲は実体の寸法（wasm32 の切り捨て対策）
+        assert_eq!(eval("=COUNTIF(A:XFD,\">0\")"), "30");
+        // 条件集計は実体の列幅が違っても座標で照合する
+        let s_range = Value::Range(vec![vec![Value::Empty], vec![Value::Number(1.0)]]);
+        let t_range = Value::Range(vec![
+            vec![Value::Empty, Value::Number(1.0)],
+            vec![Value::Empty, Value::Empty],
+        ]);
+        let vals = vec![
+            s_range,
+            Value::Text(">0".to_string()),
+            t_range,
+            Value::Text(">0".to_string()),
+        ];
+        let mut expanded = 0u64;
+        // 論理形状はどちらも 2×2（全行参照の切り詰め後の幅が違う状態）
+        let shapes = vec![Some((2, 2)), None, Some((2, 2)), None];
+        let r = conditional("COUNTIFS", &vals, &shapes, &mut expanded, 1_000_000).unwrap();
+        assert_eq!(r.to_display(), "0");
+        // 照合 1 回ごとに予算を課金する（多数の条件で予算を超える）
+        let ten = Value::Range(vec![vec![Value::Number(1.0); 10]]);
+        let many: Vec<Value> = (0..4)
+            .flat_map(|_| {
+                [
+                    ten.clone(),
+                    Value::Text("\"\"".trim_matches('"').to_string()),
+                ]
+            })
+            .collect();
+        let mut expanded = 0u64;
+        assert!(conditional("COUNTIFS", &many, &[], &mut expanded, 5).is_err());
+        // 複数エリアの定義名を和集合に含める（別名経由とエラー値を含む場合）
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.names.insert(
+            "MULTI".to_string(),
+            "Data!$A$1:$A$3,Data!$C$1:$C$3".to_string(),
+        );
+        book.names
+            .insert("MULTI_ALIAS".to_string(), "MULTI".to_string());
+        book.names.insert(
+            "MULTI_ERR".to_string(),
+            "Data!$F$2:$F$2,Data!$A$1".to_string(),
+        );
+        assert_eq!(
+            book.eval(Some("Data"), "=SUM((MULTI_ALIAS,A1))")
+                .unwrap()
+                .to_display(),
+            "16"
+        );
+        assert_eq!(
+            book.eval(Some("Data"), "=COUNT((MULTI_ERR,A2))")
+                .unwrap()
+                .to_display(),
+            "2"
+        );
+        // SEARCH の範囲外開始位置でも前処理を課金し、FIND はバイト長で課金する
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.max_eval_cells = 5;
+        assert!(book.eval(Some("Data"), "=SEARCH(\"b\",\"abc\",4)").is_err());
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.max_eval_cells = 6;
+        assert_eq!(
+            book.eval(Some("Data"), "=SEARCH(\"b\",\"abc\",4)")
+                .unwrap()
+                .to_display(),
+            "#VALUE!"
+        );
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.max_eval_cells = 11;
+        assert!(book.eval(Some("Data"), "=FIND(\"あ\",\"あいう\")").is_err());
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.max_eval_cells = 12;
+        assert_eq!(
+            book.eval(Some("Data"), "=FIND(\"あ\",\"あいう\")")
+                .unwrap()
+                .to_display(),
+            "1"
         );
     }
 
