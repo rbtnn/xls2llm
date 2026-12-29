@@ -10,22 +10,27 @@ use std::io::Cursor;
 /// セルに格納されたエラー値（`#REF!` を含む）とは区別し、集計関数が無視して
 /// よいセルのエラー値と、伝播すべき参照エラーを見分けるために使う。
 const BROKEN_REF: &str = "#REF!\u{1}";
+/// 定義名が解決できない（`#NAME?`）。
+const BROKEN_NAME: &str = "#NAME?\u{1}";
+/// 交差の重なりが無い（`#NULL!`）。
+const BROKEN_NULL: &str = "#NULL!\u{1}";
 
-/// セルに格納する値として、参照エラーを通常の `#REF!` に直す。
+/// 内部の参照エラーコードか（セルのエラー値と区別して伝播する）。
+fn is_ref_error_code(code: &str) -> bool {
+    code.ends_with('\u{1}')
+}
+
+/// セルに格納する値として、参照エラーを通常のエラーコードに直す。
 fn normalize_cell_value(v: Value) -> Value {
     match v {
-        Value::Error(e) if e == BROKEN_REF => Value::Error("#REF!".to_string()),
+        Value::Error(e) if is_ref_error_code(&e) => Value::Error(display_code(&e).to_string()),
         other => other,
     }
 }
 
-/// 内部エラーコードを表示用のコードにする。
+/// 内部エラーコードを表示用のコードにする（末尾の `\u{1}` を落とす）。
 fn display_code(code: &str) -> &str {
-    if code == BROKEN_REF {
-        "#REF!"
-    } else {
-        code
-    }
+    code.strip_suffix('\u{1}').unwrap_or(code)
 }
 
 /// 数式の入れ子（パーサ・評価）の上限。
@@ -869,23 +874,19 @@ impl Parser {
         Ok(Node::BrokenRef)
     }
     fn skip_reference_tail(&mut self) -> Result<(), String> {
-        match self.current().clone() {
-            Tok::Word(_) => {
-                self.advance();
-                if matches!(self.current(), Tok::Sym(':')) {
-                    self.advance();
-                    if matches!(self.current(), Tok::Word(_)) {
-                        self.advance();
-                    }
-                }
-                Ok(())
-            }
-            Tok::Err(_) => {
-                self.advance();
-                Ok(())
-            }
-            x => Err(format!("expected reference, got {:?}", x)),
+        // セル参照・列参照・全行参照（`2:2`）・エラー参照を受け付ける。
+        let is_ref_tok = |t: &Tok| matches!(t, Tok::Word(_) | Tok::Num(_) | Tok::Err(_));
+        if !is_ref_tok(&self.current().clone()) {
+            return Err(format!("expected reference, got {:?}", self.current()));
         }
+        self.advance();
+        if matches!(self.current(), Tok::Sym(':')) {
+            self.advance();
+            if is_ref_tok(&self.current().clone()) {
+                self.advance();
+            }
+        }
+        Ok(())
     }
     fn parse_ref_after_sheet(
         &mut self,
@@ -1318,10 +1319,10 @@ impl FormulaBook {
                             }
                             Ok(ast) => self.eval_node(&ast, sheet),
                             Err(e) if e == LIMIT_ERROR => Err(e),
-                            Err(_) => Ok(Value::err("#NAME?")),
+                            Err(_) => Ok(Value::err(BROKEN_NAME)),
                         }
                     }
-                    None => Ok(Value::err("#NAME?")),
+                    None => Ok(Value::err(BROKEN_NAME)),
                 };
                 self.evaluating_names.remove(&key);
                 result
@@ -1393,7 +1394,7 @@ impl FormulaBook {
                     match self.node_area(item, sheet)? {
                         AreaResult::Area(_) => {}
                         AreaResult::InvalidRef => return Ok(Value::err(BROKEN_REF)),
-                        AreaResult::Empty => return Ok(Value::err("#NULL!")),
+                        AreaResult::Empty => return Ok(Value::err(BROKEN_NULL)),
                         AreaResult::NotRef => {
                             // 複数エリアの定義名はその範囲を連結する。
                             // 参照でない値はエラーだけを伝播し、それ以外は #VALUE!。
@@ -1437,7 +1438,7 @@ impl FormulaBook {
             }
             Node::Intersect(a, b) => match self.intersect_nodes(a, b, sheet)? {
                 AreaResult::Area(r) => self.eval_node(&Node::Ref(r), sheet),
-                AreaResult::Empty => Ok(Value::err("#NULL!")),
+                AreaResult::Empty => Ok(Value::err(BROKEN_NULL)),
                 AreaResult::InvalidRef => Ok(Value::err(BROKEN_REF)),
                 AreaResult::NotRef => {
                     // 参照以外（動的な範囲）は位置情報がないので #VALUE!。
@@ -1723,17 +1724,23 @@ impl FormulaBook {
             ))),
             Node::Union(items) => {
                 let mut total_rows = 0u64;
-                let mut max_cols = 0u64;
+                let mut cols: Option<u64> = None;
                 for item in items {
                     match self.node_shape(item, sheet)? {
                         Some((r, c)) => {
+                            // 幅が揃わない和集合は矩形として扱わない（INDEX などで
+                            // 座標が欠けるため、通常の評価経路に任せる）。
+                            match cols {
+                                None => cols = Some(c),
+                                Some(prev) if prev != c => return Ok(None),
+                                _ => {}
+                            }
                             total_rows = total_rows.saturating_add(r);
-                            max_cols = max_cols.max(c);
                         }
                         None => return Ok(None),
                     }
                 }
-                Ok(Some((total_rows, max_cols)))
+                Ok(cols.map(|c| (total_rows, c)))
             }
             Node::Call(name, args) => {
                 let fn_name = name.trim_start_matches("_XLFN.").to_ascii_uppercase();
@@ -2064,7 +2071,7 @@ impl FormulaBook {
                     };
                     return Ok(Value::Number(n as f64));
                 }
-                AreaResult::Empty => return Ok(Value::err("#NULL!")),
+                AreaResult::Empty => return Ok(Value::err(BROKEN_NULL)),
                 AreaResult::InvalidRef => return Ok(Value::err(BROKEN_REF)),
                 // 参照以外（動的な範囲）は位置情報がないので #VALUE!。
                 // 引数そのもののエラー（`ROW(#REF!)` など）は先に伝播する。
@@ -2265,8 +2272,8 @@ impl FormulaBook {
                     other => other.scalar_error(),
                 };
                 let Some(code) = scalar_err else { continue };
-                if code == BROKEN_REF {
-                    return Ok(Value::err(BROKEN_REF));
+                if is_ref_error_code(&code) {
+                    return Ok(Value::err(&code));
                 }
                 if let Some(a) = args.get(i) {
                     let ref_like = matches!(
@@ -2290,7 +2297,8 @@ impl FormulaBook {
             "SUMIF" | "COUNTIF" | "AVERAGEIF" | "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "SUMPRODUCT"
         ) {
             for a in args {
-                logical_shapes.push(self.node_logical_shape(a, sheet)?);
+                // INDEX を含む参照も論理寸法で扱う。
+                logical_shapes.push(self.node_shape(a, sheet)?);
             }
         }
         // 参照（セル・定義名）由来の引数は範囲と同じ扱いにする（SUM(A1) の文字列を無視）。
@@ -2719,8 +2727,24 @@ struct Criterion<'a> {
     wildcard: Option<Wildcard>,
 }
 
+/// テスト用: 実際にコンパイルした条件の数。
+#[cfg(test)]
+static COMPILED_CRITERIA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl<'a> Criterion<'a> {
-    fn new(crit: &'a Value) -> Criterion<'a> {
+    /// 条件を解析・コンパイルする。文字列長に基づく上界を**解析前に**課金する。
+    fn new(crit: &'a Value, expanded: &mut u64, limit: u64) -> Result<Criterion<'a>, String> {
+        let len = match crit.scalar() {
+            Value::Text(t) => t.len() as u64,
+            _ => 0,
+        };
+        charge(expanded, len.saturating_mul(2).saturating_add(2), limit)?;
+        #[cfg(test)]
+        COMPILED_CRITERIA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Self::new_unchecked(crit))
+    }
+
+    fn new_unchecked(crit: &'a Value) -> Criterion<'a> {
         let (op, rest) = match crit.scalar() {
             Value::Text(s) => split_criteria_op(s),
             _ => ("", ""),
@@ -2963,15 +2987,10 @@ fn conditional(
     let scan_cols = (scan_cols as u64).min(first.1) as usize;
     let scan_cells = scan_rows as u64 * scan_cols as u64;
     // 条件は一度だけ解析する（ワイルドカードは演算子を除いた部分で作る）。
-    // 条件は解析・コンパイルの前に、文字列長に基づく上界を予算へ計上する。
+    // 条件は 1 本ずつ、解析・コンパイルの前に文字列長で課金しながら作る。
     let mut criteria: Vec<Criterion> = Vec::with_capacity(pairs.len());
     for &(_, ci) in &pairs {
-        let len = match vals[ci].scalar() {
-            Value::Text(t) => t.len() as u64,
-            _ => 0,
-        };
-        charge(expanded, len.saturating_mul(2).saturating_add(2), limit)?;
-        criteria.push(Criterion::new(&vals[ci]));
+        criteria.push(Criterion::new(&vals[ci], expanded, limit)?);
     }
     let blank = Value::Empty;
     // 空白セルの照合結果は条件ごとに 1 回だけ求める。
@@ -3457,6 +3476,33 @@ fn format_date(serial: f64, fmt: &str) -> Option<String> {
     Some(out)
 }
 
+/// 非負の値を固定小数の十進文字列にし、指定の小数桁で四捨五入（0.5 切り上げ）する。
+fn format_fixed_half_up(v: f64, decimals: usize) -> String {
+    // 1 桁多く出して、その桁で切り上げを判定する（浮動小数点の拡大はしない）。
+    let mut digits: Vec<u8> = format!("{:.*}", decimals + 1, v).into_bytes();
+    let last = digits.pop().unwrap_or(b'0');
+    if last >= b'5' {
+        let mut i = digits.len();
+        loop {
+            if i == 0 {
+                digits.insert(0, b'1');
+                break;
+            }
+            i -= 1;
+            if digits[i] == b'.' {
+                continue;
+            }
+            if digits[i] == b'9' {
+                digits[i] = b'0';
+            } else {
+                digits[i] += 1;
+                break;
+            }
+        }
+    }
+    String::from_utf8(digits).unwrap_or_default()
+}
+
 fn group_thousands(int_part: &str) -> String {
     let mut out = String::new();
     let len = int_part.len();
@@ -3532,15 +3578,8 @@ fn format_number(value: f64, fmt: &str) -> String {
         .collect();
     let decimals = frac_placeholders.len();
     let total_decimals = decimals + percent_shift;
-    let factor = 10f64.powi(total_decimals as i32);
-    let scaled = v * factor;
-    // 桁が大きすぎて拡大できない場合はそのまま扱う（小数部は存在しない）。
-    let rounded = if scaled.is_finite() {
-        (scaled + 0.5).floor() / factor
-    } else {
-        v
-    };
-    let s = format!("{:.*}", total_decimals, rounded);
+    // 浮動小数点の拡大・縮小をせず、十進文字列に直してから四捨五入する。
+    let s = format_fixed_half_up(v, total_decimals);
     let (mut int_str, mut frac_str) = match s.split_once('.') {
         Some((a, b)) => (a.to_string(), b.to_string()),
         None => (s.clone(), String::new()),
@@ -4078,7 +4117,7 @@ fn lookup(
                         for r in rows {
                             match r.get(col - 1) {
                                 Some(v) => out.push(vec![v.clone()]),
-                                None => return Ok(Value::err("#REF!")),
+                                None => return Ok(Value::err(BROKEN_REF)),
                             }
                         }
                         return Ok(Value::Range(out));
@@ -4089,19 +4128,19 @@ fn lookup(
                                 charge(expanded, r.len() as u64, limit)?;
                                 Ok(Value::Range(vec![r.clone()]))
                             }
-                            None => Ok(Value::err("#REF!")),
+                            None => Ok(Value::err(BROKEN_REF)),
                         };
                     }
                     let r = match rows.get(row - 1) {
                         Some(r) => r,
-                        None => return Ok(Value::err("#REF!")),
+                        None => return Ok(Value::err(BROKEN_REF)),
                     };
                     // Excel の INDEX は参照を返すので、集計で出自を保てるよう
                     // 1 セルでも 1x1 の範囲として返す。
                     charge(expanded, 1, limit)?;
                     Ok(match r.get(col - 1) {
                         Some(v) => Value::Range(vec![vec![v.clone()]]),
-                        None => Value::err("#REF!"),
+                        None => Value::err(BROKEN_REF),
                     })
                 }
                 v if row == 1 && col == 1 => {
@@ -4114,7 +4153,7 @@ fn lookup(
                         Ok(v.clone())
                     }
                 }
-                _ => Ok(Value::err("#REF!")),
+                _ => Ok(Value::err(BROKEN_REF)),
             }
         }
         "MATCH" => {
@@ -6284,6 +6323,73 @@ mod tests {
         ];
         let mut expanded = 0u64;
         assert!(conditional("COUNTIFS", &vals, &shapes, &mut expanded, 100).is_err());
+    }
+
+    #[test]
+    fn review_round9_fixes() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        // 参照の解決失敗は IF や INDEX を経由しても伝播する
+        assert_eq!(eval("=COUNT(IF(TRUE,UndefinedName,0))"), "#NAME?");
+        assert_eq!(eval("=COUNTIF(INDEX(A1:A3,4),\"<>\")"), "#REF!");
+        assert_eq!(eval("=COUNT(IF(TRUE,A1 B1,0))"), "#NULL!");
+        // 不揃いな和集合は矩形として扱わない（INDEX の座標が欠ける）
+        assert_eq!(eval("=ROWS(INDEX((A1,B1:C1),0,2))"), "#REF!");
+        assert_eq!(eval("=INDEX((A1,B1:C1),0,2)"), "#REF!");
+        // INDEX を含む参照も論理寸法で扱う
+        assert_eq!(eval("=SUMPRODUCT(A:A,INDEX(A:A,0))"), "14");
+        assert_eq!(eval("=SUMPRODUCT(Data!A1:A2,Other!A1:A2)"), "50");
+        // TEXT のパーセントは十進の桁移動で正確に
+        assert_eq!(
+            eval("=TEXT(500000000000010,\"0.00%\")"),
+            "50000000000001000.00%"
+        );
+        assert_eq!(eval("=TEXT(1.005,\"0.00\")"), "1.01");
+        assert_eq!(eval("=TEXT(0.123,\"0.0%\")"), "12.3%");
+        // 外部ブックの全行参照も和集合の中で #REF!
+        assert_eq!(eval("=SUM((A1,[Book.xlsx]Data!2:2))"), "#REF!");
+        assert_eq!(eval("=IFERROR(SUM((A1,[Book.xlsx]Data!2:2)),0)"), "0");
+        // node_shape の深さ境界（深い INDEX の AST を直接渡す）
+        let make = |levels: usize| {
+            let mut node = Node::Ref(RefNode::new(None, None, 1, 1, 1, 1));
+            for _ in 0..levels {
+                node = Node::Call(
+                    "INDEX".to_string(),
+                    vec![node, Node::Lit(Value::Number(1.0))],
+                );
+            }
+            node
+        };
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        // 1 段あたり node_shape 1 + eval_node(1) の 2 段消費
+        assert_eq!(
+            book.node_shape(&make(MAX_FORMULA_DEPTH / 2 - 2), "data")
+                .unwrap(),
+            Some((1, 1))
+        );
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        assert!(book.node_shape(&make(MAX_FORMULA_DEPTH), "data").is_err());
+        // 条件の前処理: 予算を超えた条件はコンパイルしない
+        let g = Value::Range(vec![vec![Value::Text("a".to_string())]]);
+        let long = "x".repeat(10_000);
+        let vals = vec![
+            g.clone(),
+            Value::Text("a".to_string()),
+            g,
+            Value::Text(long),
+        ];
+        let shapes = vec![Some((1, 1)), None, Some((1, 1)), None];
+        COMPILED_CRITERIA.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut expanded = 0u64;
+        assert!(conditional("COUNTIFS", &vals, &shapes, &mut expanded, 100).is_err());
+        assert_eq!(
+            COMPILED_CRITERIA.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the over-budget criterion must not be compiled"
+        );
     }
 
     #[test]
