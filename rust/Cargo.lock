@@ -519,6 +519,7 @@ name = "xls2llm-core"
 version = "0.6.0"
 dependencies = [
  "calamine",
+ "cfb",
  "codepage",
  "encoding_rs",
  "miniz_oxide",

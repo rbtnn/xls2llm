@@ -1,4 +1,4 @@
-use crate::xls_forms::Cfb;
+use crate::xls_forms::{cfb_open, cfb_stream};
 
 #[derive(Debug, Clone)]
 pub struct VbaModuleMeta {
@@ -279,10 +279,9 @@ fn parse_dir(raw: &[u8]) -> Result<VbaProjectMeta, String> {
     Ok(meta)
 }
 
-fn project_from_cfb(cfb: &Cfb) -> Result<VbaProjectMeta, String> {
-    let dir_compressed = cfb
-        .stream_in_storage("VBA", &["dir"])
-        .or_else(|_| cfb.stream(&["dir"]))?;
+fn project_from_cfb(data: &[u8]) -> Result<VbaProjectMeta, String> {
+    let mut cfb = cfb_open(data)?;
+    let dir_compressed = cfb_stream(&mut cfb, &["/VBA/dir", "/dir"])?;
     let dir_raw = decompress(&dir_compressed)?;
     parse_dir(&dir_raw)
 }
@@ -292,8 +291,7 @@ fn project_from_zip(data: &[u8]) -> Result<Option<VbaProjectMeta>, String> {
         Some(bin) => bin,
         None => return Ok(None),
     };
-    let cfb = Cfb::open(&bin)?;
-    Ok(Some(project_from_cfb(&cfb)?))
+    Ok(Some(project_from_cfb(&bin)?))
 }
 
 pub fn module_kind_name(kind: u8) -> &'static str {
@@ -309,11 +307,10 @@ pub fn read_vba_metadata(data: &[u8]) -> Result<Option<VbaProjectMeta>, String> 
         return project_from_zip(data);
     }
     if crate::xls_forms::is_xls_cfb_bytes(data) {
-        let cfb = Cfb::open(data)?;
-        return match project_from_cfb(&cfb) {
+        return match project_from_cfb(data) {
             Ok(p) => Ok(Some(p)),
             Err(e) => {
-                if e == "CFB: storage not found: VBA" || e.contains("stream not found") {
+                if e.contains("stream not found") {
                     Ok(None)
                 } else {
                     Err(e)
