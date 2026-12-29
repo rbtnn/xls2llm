@@ -362,6 +362,8 @@ struct Parser {
     spaced: Vec<bool>,
     pos: usize,
     depth: usize,
+    /// 関数引数や配列要素の中では `,` が区切りなので、和集合として扱わない。
+    comma_is_separator: bool,
 }
 
 impl Parser {
@@ -371,6 +373,7 @@ impl Parser {
             spaced: tokens.spaced,
             pos: 0,
             depth: 0,
+            comma_is_separator: false,
         }
     }
     /// 現在のトークンの直前に空白があったか。
@@ -390,28 +393,41 @@ impl Parser {
             return Err(LIMIT_ERROR.to_string());
         }
         // トップレベルでは `,` を参照の和集合（複数エリアの名前定義など）として扱う。
-        let n = self.parse_union()?;
+        self.comma_is_separator = false;
+        let n = self.parse_cmp()?;
         if !matches!(self.current(), Tok::End) {
             return Err(format!("unexpected token: {:?}", self.current()));
         }
         Ok(n)
     }
-    /// 参照の和集合 `A1:A3,C1:C3`（括弧内とトップレベルのみ）。
-    fn parse_union(&mut self) -> Result<Node, String> {
-        let first = self.parse_cmp()?;
-        if !matches!(self.current(), Tok::Sym(',')) {
+    /// 参照演算子（交差 = 空白、和集合 = カンマ）。算術より高い優先順位で解析する。
+    fn parse_reference(&mut self) -> Result<Node, String> {
+        let first = self.parse_intersect()?;
+        if self.comma_is_separator || !matches!(self.current(), Tok::Sym(',')) {
             return Ok(first);
         }
         let mut items = vec![first];
         while matches!(self.current(), Tok::Sym(',')) {
             self.advance();
-            items.push(self.parse_cmp()?);
+            items.push(self.parse_intersect()?);
         }
         // 和集合は参照（セル・範囲・交差・名前）だけを受け付ける。
         if items.iter().any(|n| !is_reference_node(n)) {
             return Err("union requires references".to_string());
         }
         Ok(Node::Union(items))
+    }
+    /// 交差演算子: 空白で区切られた参照 `A1:C3 B2:D4`。
+    fn parse_intersect(&mut self) -> Result<Node, String> {
+        let mut n = self.parse_primary()?;
+        while self.current_spaced() && self.starts_reference() {
+            let rhs = self.parse_primary()?;
+            if !is_reference_node(&n) || !is_reference_node(&rhs) {
+                return Err("intersection requires references".to_string());
+            }
+            n = Node::Intersect(Box::new(n), Box::new(rhs));
+        }
+        Ok(n)
     }
     fn parse_cmp(&mut self) -> Result<Node, String> {
         if self.depth >= MAX_FORMULA_DEPTH {
@@ -492,18 +508,18 @@ impl Parser {
                 _ => break,
             }
         }
-        let mut n = self.parse_primary()?;
+        let mut n = self.parse_percent()?;
+        for op in prefixes.into_iter().rev() {
+            n = Node::Unary(op, Box::new(n));
+        }
+        Ok(n)
+    }
+    /// 後置 `%`（参照演算子より低い優先順位）。
+    fn parse_percent(&mut self) -> Result<Node, String> {
+        let mut n = self.parse_reference()?;
         while matches!(self.current(), Tok::Op(op) if op == "%") {
             self.advance();
             n = Node::Unary('%', Box::new(n));
-        }
-        // 交差演算子: 空白で区切られた参照 `A1:C3 B2:D4`。
-        while self.current_spaced() && self.starts_reference() {
-            let rhs = self.parse_primary()?;
-            n = Node::Intersect(Box::new(n), Box::new(rhs));
-        }
-        for op in prefixes.into_iter().rev() {
-            n = Node::Unary(op, Box::new(n));
         }
         Ok(n)
     }
@@ -553,9 +569,11 @@ impl Parser {
             }
             Tok::Word(w) => {
                 self.advance();
-                if matches!(self.current(), Tok::Sym('(')) {
+                if matches!(self.current(), Tok::Sym('(')) && !self.current_spaced() {
                     self.advance();
                     let mut args = Vec::new();
+                    let saved_sep = self.comma_is_separator;
+                    self.comma_is_separator = true;
                     if !matches!(self.current(), Tok::Sym(')')) {
                         loop {
                             if matches!(self.current(), Tok::Sym(',')) {
@@ -574,6 +592,7 @@ impl Parser {
                             break;
                         }
                     }
+                    self.comma_is_separator = saved_sep;
                     if !matches!(self.current(), Tok::Sym(')')) {
                         return Err("expected ')'".to_string());
                     }
@@ -635,6 +654,8 @@ impl Parser {
                 }
                 let mut rows: Vec<Vec<Node>> = Vec::new();
                 let mut row: Vec<Node> = Vec::new();
+                let saved_sep = self.comma_is_separator;
+                self.comma_is_separator = true;
                 loop {
                     row.push(self.parse_cmp()?);
                     match self.current() {
@@ -653,6 +674,7 @@ impl Parser {
                         x => return Err(format!("unexpected token in array: {:?}", x)),
                     }
                 }
+                self.comma_is_separator = saved_sep;
                 let width = rows.first().map(|r| r.len()).unwrap_or(0);
                 if width == 0 || rows.iter().any(|r| r.len() != width) {
                     return Err("array rows must have the same length".to_string());
@@ -663,7 +685,10 @@ impl Parser {
             Tok::Sym('[') => self.parse_external_ref(),
             Tok::Sym('(') => {
                 self.advance();
-                let n = self.parse_union()?;
+                let saved_sep = self.comma_is_separator;
+                self.comma_is_separator = false;
+                let n = self.parse_cmp()?;
+                self.comma_is_separator = saved_sep;
                 if !matches!(self.current(), Tok::Sym(')')) {
                     return Err("expected ')'".to_string());
                 }
@@ -837,6 +862,8 @@ enum AreaResult {
     Area(RefNode),
     /// 重なりが無い（`#NULL!`）。
     Empty,
+    /// 存在しないシートなど無効な参照（`#REF!`）。
+    InvalidRef,
     /// 参照ではない（動的な値）。
     NotRef,
 }
@@ -1125,6 +1152,14 @@ impl FormulaBook {
             }
             Node::Call(name, args) => self.eval_call(name, args, sheet),
             Node::Union(items) => {
+                // 定義名は値の展開前に参照かどうかを確認する。
+                for item in items {
+                    if let Node::Name(n) = item {
+                        if !self.name_is_reference(n) {
+                            return Ok(Value::err("#VALUE!"));
+                        }
+                    }
+                }
                 let mut rows: Vec<Vec<Value>> = Vec::new();
                 for item in items {
                     let v = self.eval_node(item, sheet)?;
@@ -1146,6 +1181,7 @@ impl FormulaBook {
             Node::Intersect(a, b) => match self.intersect_nodes(a, b, sheet)? {
                 AreaResult::Area(r) => self.eval_node(&Node::Ref(r), sheet),
                 AreaResult::Empty => Ok(Value::err("#NULL!")),
+                AreaResult::InvalidRef => Ok(Value::err("#REF!")),
                 AreaResult::NotRef => {
                     // 参照以外（動的な範囲）は位置情報がないので #VALUE!。
                     // 引数のエラーは先に伝播する。
@@ -1186,6 +1222,10 @@ impl FormulaBook {
             .as_deref()
             .map(|s| self.normalize_sheet(s))
             .unwrap_or_else(|| sheet.to_string());
+        // 存在しないシートは #NULL! より先に #REF! にする。
+        if !self.sheets.contains_key(&sh_a) || !self.sheets.contains_key(&sh_b) {
+            return Ok(AreaResult::InvalidRef);
+        }
         if sh_a != sh_b {
             return Ok(AreaResult::Empty);
         }
@@ -1211,6 +1251,17 @@ impl FormulaBook {
 
     /// ノードを参照（セル・範囲・交差の連鎖）として解決する。
     fn node_area(&mut self, node: &Node, sheet: &str) -> Result<AreaResult, String> {
+        // 参照解決も eval_node と同じ深さ上限を共有する（長い連鎖でのスタック消費を防ぐ）。
+        if self.depth >= MAX_FORMULA_DEPTH {
+            return Err(LIMIT_ERROR.to_string());
+        }
+        self.depth += 1;
+        let result = self.node_area_inner(node, sheet);
+        self.depth -= 1;
+        result
+    }
+
+    fn node_area_inner(&mut self, node: &Node, sheet: &str) -> Result<AreaResult, String> {
         match node {
             Node::Ref(r) => Ok(AreaResult::Area(r.clone())),
             Node::Intersect(a, b) => self.intersect_nodes(a, b, sheet),
@@ -1225,6 +1276,8 @@ impl FormulaBook {
                         let parsed = lex(&text).and_then(|toks| Parser::new(toks).parse());
                         match parsed {
                             Ok(ast) => self.node_area(&ast, sheet),
+                            // 構文エラーは参照ではない扱い、制限エラーは伝播する。
+                            Err(e) if e == LIMIT_ERROR => Err(e),
                             Err(_) => Ok(AreaResult::NotRef),
                         }
                     }
@@ -1573,65 +1626,76 @@ impl FormulaBook {
                     None => Value::err("#VALUE!"),
                 });
             }
-            if let AreaResult::Area(r) = self.node_area(&args[0], sheet)? {
-                let sh = r
-                    .sheet
-                    .as_deref()
-                    .map(|s| self.normalize_sheet(s))
-                    .unwrap_or_else(|| sheet.to_string());
-                if !self.sheets.contains_key(&sh) {
-                    return Ok(Value::err("#REF!"));
-                }
-                let n = if is_row {
-                    if r.r1 == 0 {
+            match self.node_area(&args[0], sheet)? {
+                AreaResult::Area(r) => {
+                    let sh = r
+                        .sheet
+                        .as_deref()
+                        .map(|s| self.normalize_sheet(s))
+                        .unwrap_or_else(|| sheet.to_string());
+                    if !self.sheets.contains_key(&sh) {
+                        return Ok(Value::err("#REF!"));
+                    }
+                    let n = if is_row {
+                        if r.r1 == 0 {
+                            1
+                        } else {
+                            r.r1
+                        }
+                    } else if r.c1 == 0 {
                         1
                     } else {
-                        r.r1
-                    }
-                } else if r.c1 == 0 {
-                    1
-                } else {
-                    r.c1
-                };
-                return Ok(Value::Number(n as f64));
+                        r.c1
+                    };
+                    return Ok(Value::Number(n as f64));
+                }
+                AreaResult::Empty => return Ok(Value::err("#NULL!")),
+                AreaResult::InvalidRef => return Ok(Value::err("#REF!")),
+                // 参照以外（動的な範囲）は位置情報がないので #VALUE!。
+                AreaResult::NotRef => return Ok(Value::err("#VALUE!")),
             }
-            // 参照以外（動的な範囲）は位置情報がないので #VALUE!。
-            return Ok(Value::err("#VALUE!"));
         }
 
         // SUMIF / AVERAGEIF の対象範囲が参照なら、条件範囲と同じ形状に左上から展開する。
         if (fn_name == "SUMIF" || fn_name == "AVERAGEIF") && args.len() >= 3 {
-            if let Node::Ref(r) = &args[2] {
-                let crit_range = self.eval_node(&args[0], sheet)?;
-                let (rows, cols) = range_shape(&crit_range);
-                let expanded = RefNode {
-                    sheet: r.sheet.clone(),
-                    sheet2: r.sheet2.clone(),
-                    r1: r.r1,
-                    c1: r.c1,
-                    r2: if r.r1 == 0 {
-                        0
+            if let AreaResult::Area(r) = self.node_area(&args[2], sheet)? {
+                if r.sheet2.is_none() {
+                    let crit_range = self.eval_node(&args[0], sheet)?;
+                    let (rows, cols) = range_shape(&crit_range);
+                    let rows = rows.max(1) as u32;
+                    let cols = cols.max(1) as u32;
+                    // 全列参照（C:C）や全行参照は 1 行目・1 列目から展開する。
+                    let (r1, r2) = if r.r1 == 0 {
+                        (1, rows)
                     } else {
-                        r.r1.saturating_add(rows.saturating_sub(1) as u32)
-                    },
-                    c2: if r.c1 == 0 {
-                        0
+                        (r.r1, r.r1.saturating_add(rows - 1))
+                    };
+                    let (c1, c2) = if r.c1 == 0 {
+                        (1, cols)
                     } else {
-                        r.c1.saturating_add(cols.saturating_sub(1) as u32)
-                    },
-                };
-                let crit = self.eval_node(&args[1], sheet)?;
-                if let Some(code) = crit.scalar_error() {
-                    return Ok(Value::err(&code));
+                        (r.c1, r.c1.saturating_add(cols - 1))
+                    };
+                    let expanded = RefNode {
+                        sheet: r.sheet.clone(),
+                        sheet2: None,
+                        r1,
+                        c1,
+                        r2,
+                        c2,
+                    };
+                    let crit = self.eval_node(&args[1], sheet)?;
+                    if let Some(code) = crit.scalar_error() {
+                        return Ok(Value::err(&code));
+                    }
+                    let target = self.eval_node(&Node::Ref(expanded), sheet)?;
+                    let vals2 = vec![crit_range, crit, target];
+                    return conditional(
+                        &fn_name,
+                        &vals2,
+                        &mut self.expanded_cells,
+                        self.max_eval_cells,
+                    );
                 }
-                let target = self.eval_node(&Node::Ref(expanded), sheet)?;
-                let vals2 = vec![crit_range, crit, target];
-                return conditional(
-                    &fn_name,
-                    &vals2,
-                    &mut self.expanded_cells,
-                    self.max_eval_cells,
-                );
             }
         }
 
@@ -1674,7 +1738,15 @@ impl FormulaBook {
         // 引数のエラーで短絡しない。
         let inspects_errors = matches!(
             fn_name.as_str(),
-            "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" | "INDEX" | "MATCH" | "VLOOKUP"
+            "ISBLANK"
+                | "ISNUMBER"
+                | "ISTEXT"
+                | "ISERROR"
+                | "ISNA"
+                | "INDEX"
+                | "MATCH"
+                | "VLOOKUP"
+                | "HLOOKUP"
         );
         if !range_error_tolerant && !inspects_errors {
             if let Some(code) = vals.iter().find_map(|v| v.scalar_error()) {
@@ -1995,8 +2067,8 @@ fn stats_ranges(
     if vals.is_empty() {
         return Ok(Value::err("#VALUE!"));
     }
-    let shape = range_shape(&vals[0]);
-    if vals.iter().any(|v| range_shape(v) != shape) {
+    let first = &vals[0];
+    if vals.iter().any(|v| !shapes_equal(v, first)) {
         return Ok(Value::err("#VALUE!"));
     }
     let total: u64 = vals.iter().map(range_cell_count).sum();
@@ -2032,6 +2104,18 @@ fn range_shape(v: &Value) -> (usize, usize) {
     }
 }
 
+/// 2 つの値の形状が完全に一致するか（不揃いな範囲は行ごとの幅も比較する）。
+fn shapes_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Range(ra), Value::Range(rb)) => {
+            ra.len() == rb.len() && ra.iter().zip(rb).all(|(x, y)| x.len() == y.len())
+        }
+        (Value::Range(ra), _) => ra.len() == 1 && ra.first().map(|r| r.len()) == Some(1),
+        (_, Value::Range(rb)) => rb.len() == 1 && rb.first().map(|r| r.len()) == Some(1),
+        _ => true,
+    }
+}
+
 /// 範囲のセル数。
 fn range_cell_count(v: &Value) -> u64 {
     match v {
@@ -2058,7 +2142,7 @@ fn split_criteria_op(s: &str) -> (&str, &str) {
 }
 
 /// `SUMIF` 系の条件一致判定（大文字小文字を区別しない、ワイルドカード対応）。
-fn criteria_match(cell: &Value, criteria: &Value) -> bool {
+fn criteria_match(cell: &Value, criteria: &Value, wildcard: Option<&Wildcard>) -> bool {
     let cell = cell.scalar();
     match criteria.scalar() {
         Value::Number(n) => match cell {
@@ -2080,13 +2164,12 @@ fn criteria_match(cell: &Value, criteria: &Value) -> bool {
                         Value::Text(t) => t.trim().parse::<f64>().map(|x| x == n).unwrap_or(false),
                         _ => false,
                     }
-                } else if has_wildcard(rest) {
-                    matches!(cell, Value::Text(t) if wildcard_match(rest, t))
+                } else if let Some(w) = wildcard {
+                    matches!(cell, Value::Text(t) if w.matches(t))
                 } else {
-                    let lower = rest.to_lowercase();
                     match cell {
-                        Value::Text(t) => t.to_lowercase() == lower,
-                        Value::Bool(b) => lower == if *b { "true" } else { "false" },
+                        Value::Text(t) => eq_fold(t, rest),
+                        Value::Bool(b) => eq_fold(if *b { "TRUE" } else { "FALSE" }, rest),
                         _ => false,
                     }
                 }
@@ -2166,12 +2249,12 @@ fn conditional(
         }
     }
     // 複数範囲の形状は一致していること（単一条件の対象範囲は呼び出し側で展開済み）。
-    let shape = range_shape(pairs[0].0);
-    if pairs.iter().any(|(r, _)| range_shape(r) != shape) {
+    let first = pairs[0].0;
+    if pairs.iter().any(|(r, _)| !shapes_equal(r, first)) {
         return Ok(Value::err("#VALUE!"));
     }
     if let Some(t) = target {
-        if range_shape(t) != shape {
+        if !shapes_equal(t, first) {
             return Ok(Value::err("#VALUE!"));
         }
     }
@@ -2187,14 +2270,29 @@ fn conditional(
     {
         return Ok(Value::err("#VALUE!"));
     }
+    // ワイルドカードの条件は一度だけコンパイルする。
+    let wildcards: Vec<Option<Wildcard>> = pairs
+        .iter()
+        .map(|(_, crit)| match crit.scalar() {
+            Value::Text(s) if has_wildcard(s) => Some(Wildcard::compile(s)),
+            _ => None,
+        })
+        .collect();
     let mut count = 0usize;
     let mut sum = 0.0f64;
     let mut nums = 0usize;
     for i in 0..n {
-        let ok = pairs
-            .iter()
-            .enumerate()
-            .all(|(k, (_, crit))| criteria_match(cells[k][i], crit));
+        let mut ok = true;
+        for (k, (_, crit)) in pairs.iter().enumerate() {
+            // 照合ステップを予算に課金する。
+            if let (Some(w), Value::Text(t)) = (&wildcards[k], cells[k][i].scalar()) {
+                charge(expanded, w.steps(t), limit)?;
+            }
+            if !criteria_match(cells[k][i], crit, wildcards[k].as_ref()) {
+                ok = false;
+                break;
+            }
+        }
         if !ok {
             continue;
         }
@@ -2409,11 +2507,14 @@ fn unquote(fmt: &str) -> String {
 }
 
 /// 書式が日付・時刻形式か（引用符内と `[...]` は除外して判定）。
+///
+/// 日付文字（y/m/d/h/s）を含み、数値プレースホルダ（0/#/?）を含まないものを
+/// 日付・時刻として扱う（`mm` 単独も月、`#,##0` は数値）。
 fn is_date_format(fmt: &str) -> bool {
     let chars: Vec<char> = fmt.chars().collect();
     let mut in_quote = false;
-    let mut has_ymdhs = false;
-    let mut has_m = false;
+    let mut has_date_letter = false;
+    let mut has_placeholder = false;
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
@@ -2432,28 +2533,32 @@ fn is_date_format(fmt: &str) -> bool {
             }
             _ if !in_quote => {
                 let l = c.to_ascii_lowercase();
-                if matches!(l, 'y' | 'd' | 'h' | 's') {
-                    has_ymdhs = true;
+                if matches!(l, 'y' | 'm' | 'd' | 'h' | 's') {
+                    has_date_letter = true;
                 }
-                if l == 'm' {
-                    has_m = true;
+                if matches!(c, '0' | '#' | '?') {
+                    has_placeholder = true;
                 }
                 i += 1;
             }
             _ => i += 1,
         }
     }
-    has_ymdhs || (has_m && (fmt.contains('/') || fmt.contains('-') || fmt.contains(':')))
+    has_date_letter && !has_placeholder
 }
 
 /// 日付・時刻の書式（yyyy/mm/dd, h:mm, mm/dd など）を適用する。
-fn format_date(serial: f64, fmt: &str) -> String {
+fn format_date(serial: f64, fmt: &str) -> Option<String> {
     let days = serial.floor() as i64;
     let mut secs = ((serial - serial.floor()) * 86400.0).round() as i64;
     let mut day = days.max(0);
     if secs >= 86400 {
         secs -= 86400;
         day += 1;
+    }
+    // 秒の丸めで翌日へ繰り上がった結果が Excel の上限を超えたら無効。
+    if day > 2_958_465 {
+        return None;
     }
     let (y, mo, d) = serial_to_ymd(day);
     let hh = secs / 3600;
@@ -2564,7 +2669,7 @@ fn format_date(serial: f64, fmt: &str) -> String {
             }
         }
     }
-    out
+    Some(out)
 }
 
 fn group_thousands(int_part: &str) -> String {
@@ -2643,7 +2748,8 @@ fn format_number(value: f64, fmt: &str) -> String {
     while int_str.len() < min_int {
         int_str.insert(0, '0');
     }
-    if min_int == 0 && int_str == "0" && decimals > 0 {
+    if min_int == 0 && int_str == "0" {
+        // "#" のように必須桁がない書式では 0 を表示しない（TEXT(0,"#") → ""）。
         int_str.clear();
     }
     if grouping && !int_str.is_empty() {
@@ -2681,6 +2787,13 @@ fn text_format(value: &Value, fmt: &str) -> Result<Value, String> {
                 .cloned()
                 .unwrap_or_default();
             if f.contains('@') {
+                // 置換後の長さを確保前に確認する（セル文字列の上限 32,767）。
+                let at = f.matches('@').count() as u64;
+                let total = (f.chars().count() as u64 - at)
+                    .saturating_add(at.saturating_mul(s.chars().count() as u64));
+                if total > MAX_TEXT_RESULT as u64 {
+                    return Ok(Value::err("#VALUE!"));
+                }
                 Ok(Value::Text(f.replace('@', s)))
             } else {
                 Ok(Value::Text(s.clone()))
@@ -2709,7 +2822,10 @@ fn text_format(value: &Value, fmt: &str) -> Result<Value, String> {
                 return Ok(Value::err("#NUM!"));
             }
             let body = if is_date {
-                format_date(mag, &f)
+                match format_date(mag, &f) {
+                    Some(s) => s,
+                    None => return Ok(Value::err("#NUM!")),
+                }
             } else {
                 format_number(mag, &f)
             };
@@ -2732,11 +2848,8 @@ fn search_wildcard(needle: &str, hay: &[char], start: usize) -> Result<Option<us
         AnyOne,
         Ch(char),
     }
-    let p: Vec<char> = needle.to_lowercase().chars().collect();
-    let h: Vec<char> = hay
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
+    let p: Vec<char> = needle.chars().map(fold_char).collect();
+    let h: Vec<char> = hay.iter().map(|c| fold_char(*c)).collect();
     let mut toks = Vec::new();
     let mut i = 0usize;
     while i < p.len() {
@@ -2882,6 +2995,9 @@ fn text(name: &str, vals: &[Value]) -> Result<Value, String> {
             if vals.len() < 3 {
                 return Ok(Value::err("#VALUE!"));
             }
+            if let Some(code) = vals[0].scalar_error() {
+                return Ok(Value::err(&code));
+            }
             let delim = vals[0].to_text();
             let ignore_empty = vals[1].to_bool()?;
             concat_values(&vals[2..], Some((&delim, ignore_empty)))
@@ -2906,18 +3022,19 @@ fn text(name: &str, vals: &[Value]) -> Result<Value, String> {
                 return Ok(Value::err("#VALUE!"));
             }
             let pos = if name == "FIND" {
-                // 大文字小文字を区別して部分一致を探す
+                // 大文字小文字を区別して部分一致を探す（位置ごとに 1 ステップ数える）
                 let n_chars: Vec<char> = needle.chars().collect();
                 if n_chars.is_empty() {
                     Some(start)
                 } else {
-                    let steps = (hay_chars.len() as u64 + 1).saturating_mul(n_chars.len() as u64);
-                    if steps > 4_000_000 {
-                        return Err(LIMIT_ERROR.to_string());
-                    }
                     let mut found = None;
                     let mut i = start;
+                    let mut steps = 0u64;
                     while i + n_chars.len() <= hay_chars.len() {
+                        steps += 1;
+                        if steps > 4_000_000 {
+                            return Err(LIMIT_ERROR.to_string());
+                        }
                         if hay_chars[i..i + n_chars.len()] == n_chars[..] {
                             found = Some(i);
                             break;
@@ -2927,8 +3044,12 @@ fn text(name: &str, vals: &[Value]) -> Result<Value, String> {
                     found
                 }
             } else {
-                // SEARCH: 大文字小文字を無視し、ワイルドカード（* ? ~）を使える
-                search_wildcard(&needle, &hay_chars, start)?
+                // SEARCH: 開始位置より後ろだけを対象に、大文字小文字を無視して
+                // ワイルドカード（* ? ~）で探す。
+                match search_wildcard(&needle, &hay_chars[start..], 0)? {
+                    Some(i) => Some(start + i),
+                    None => None,
+                }
             };
             match pos {
                 Some(i) => Ok(Value::Number((i + 1) as f64)),
@@ -3189,31 +3310,44 @@ fn lookup(
                 1.0
             };
             // 完全一致（match_type = 0）のときだけワイルドカードを使う。
-            let wildcard =
-                match_type == 0.0 && matches!(&lookup, Value::Text(t) if has_wildcard(t));
+            let wildcard = if match_type == 0.0 {
+                match &lookup {
+                    Value::Text(t) if has_wildcard(t) => Some(Wildcard::compile(t)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let mut found: Option<usize> = None;
             // 範囲を複製せずにそのまま走査する。
-            let consider = |v: &Value, idx: usize, found: &mut Option<usize>| -> bool {
+            let consider = |v: &Value,
+                            idx: usize,
+                            found: &mut Option<usize>,
+                            expanded: &mut u64|
+             -> Result<bool, String> {
                 // 範囲内のエラーセルは一致候補にしない（近似一致でも採用しない）。
                 if v.scalar().is_error() {
-                    return false;
+                    return Ok(false);
                 }
-                if lookup_matches(&lookup, v, wildcard) {
+                if let (Some(w), Value::Text(t)) = (&wildcard, v.scalar()) {
+                    charge(expanded, w.steps(t), limit)?;
+                }
+                if lookup_matches(&lookup, v, wildcard.as_ref()) {
                     *found = Some(idx + 1);
-                    return true;
+                    return Ok(true);
                 }
                 let cmp = compare_values(v, &lookup);
                 if (match_type > 0.0 && cmp < 0) || (match_type < 0.0 && cmp > 0) {
                     *found = Some(idx + 1);
                 }
-                false
+                Ok(false)
             };
             match &vals[1] {
                 Value::Range(rows) => {
                     let mut idx = 0usize;
                     'outer: for row in rows {
                         for v in row {
-                            if consider(v, idx, &mut found) {
+                            if consider(v, idx, &mut found, expanded)? {
                                 break 'outer;
                             }
                             idx += 1;
@@ -3222,7 +3356,7 @@ fn lookup(
                 }
                 Value::Error(e) => return Ok(Value::err(e)),
                 other => {
-                    let _ = consider(other, 0, &mut found);
+                    let _ = consider(other, 0, &mut found, expanded)?;
                 }
             }
             match found {
@@ -3259,14 +3393,24 @@ fn lookup(
                 return Ok(Value::err("#REF!"));
             }
             // 範囲検索（approx = FALSE）のときだけワイルドカードを使う。
-            let wildcard = !approx && matches!(&lookup, Value::Text(t) if has_wildcard(t));
+            let wildcard = if !approx {
+                match &lookup {
+                    Value::Text(t) if has_wildcard(t) => Some(Wildcard::compile(t)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let mut found: Option<Value> = None;
             for row in table {
                 // 候補列のエラーセルは一致・近似一致の対象にしない。
                 if row.is_empty() || row[0].is_error() {
                     continue;
                 }
-                if lookup_matches(&lookup, &row[0], wildcard) {
+                if let (Some(w), Value::Text(t)) = (&wildcard, row[0].scalar()) {
+                    charge(expanded, w.steps(t), limit)?;
+                }
+                if lookup_matches(&lookup, &row[0], wildcard.as_ref()) {
                     found = Some(row[col_index - 1].clone());
                     break;
                 }
@@ -3308,13 +3452,23 @@ fn lookup(
                 Some(h) => h,
                 None => return Ok(Value::err("#N/A")),
             };
-            let wildcard = !approx && matches!(&lookup, Value::Text(t) if has_wildcard(t));
+            let wildcard = if !approx {
+                match &lookup {
+                    Value::Text(t) if has_wildcard(t) => Some(Wildcard::compile(t)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let mut found: Option<Value> = None;
             for (c, cell) in header.iter().enumerate() {
                 if cell.is_error() {
                     continue;
                 }
-                if lookup_matches(&lookup, cell, wildcard) {
+                if let (Some(w), Value::Text(t)) = (&wildcard, cell.scalar()) {
+                    charge(expanded, w.steps(t), limit)?;
+                }
+                if lookup_matches(&lookup, cell, wildcard.as_ref()) {
                     found = table[row_index - 1].get(c).cloned();
                     break;
                 }
@@ -3384,7 +3538,15 @@ fn parse_time_text(s: &str) -> Option<f64> {
     } else {
         0.0
     };
-    if h < 0.0 || m < 0.0 || sec < 0.0 || m >= 60.0 || sec >= 60.0 {
+    if !h.is_finite()
+        || !m.is_finite()
+        || !sec.is_finite()
+        || h < 0.0
+        || m < 0.0
+        || sec < 0.0
+        || m >= 60.0
+        || sec >= 60.0
+    {
         return None;
     }
     let total = h * 3600.0 + m * 60.0 + sec;
@@ -3429,7 +3591,11 @@ fn date(name: &str, vals: &[Value]) -> Result<Value, String> {
             let serial = match &arg {
                 Value::Text(t) => match parse_time_text(t) {
                     Some(v) => v,
-                    None => return Ok(Value::err("#VALUE!")),
+                    // 時刻書式でなければ通常の数値文字列として解釈する（HOUR("0.5") → 12）。
+                    None => match t.trim().parse::<f64>() {
+                        Ok(n) if n.is_finite() => n,
+                        _ => return Ok(Value::err("#VALUE!")),
+                    },
                 },
                 other => other.to_number()?,
             };
@@ -3827,79 +3993,104 @@ fn binary_elementwise(op: &str, a: &Value, b: &Value) -> Result<Value, String> {
     }
 }
 
+/// 大文字小文字を無視するための単純な小文字化（完全な Unicode ケースフォールドは行わない）。
+fn fold_char(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+fn eq_fold(a: &str, b: &str) -> bool {
+    a.chars().map(fold_char).eq(b.chars().map(fold_char))
+}
+
 /// Excel のワイルドカード（`*` = 任意の文字列、`?` = 任意の 1 文字、`~` でエスケープ）
 /// を含むか。
 fn has_wildcard(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('~')
 }
 
-/// ワイルドカード付きのパターンが `text` に一致するか（大文字小文字は区別しない）。
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    enum Tok {
-        AnySeq,
-        AnyOne,
-        Ch(char),
-    }
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    let mut toks = Vec::new();
-    let mut i = 0;
-    while i < p.len() {
-        match p[i] {
-            '~' if i + 1 < p.len() => {
-                toks.push(Tok::Ch(p[i + 1]));
-                i += 2;
-            }
-            '*' => {
-                toks.push(Tok::AnySeq);
-                i += 1;
-            }
-            '?' => {
-                toks.push(Tok::AnyOne);
-                i += 1;
-            }
-            c => {
-                toks.push(Tok::Ch(c));
-                i += 1;
+enum WildTok {
+    AnySeq,
+    AnyOne,
+    Ch(char),
+}
+
+/// コンパイル済みのワイルドカードパターン（大文字小文字を無視）。
+struct Wildcard {
+    toks: Vec<WildTok>,
+}
+
+impl Wildcard {
+    fn compile(pattern: &str) -> Wildcard {
+        let p: Vec<char> = pattern.chars().map(fold_char).collect();
+        let mut toks = Vec::new();
+        let mut i = 0usize;
+        while i < p.len() {
+            match p[i] {
+                '~' if i + 1 < p.len() => {
+                    toks.push(WildTok::Ch(p[i + 1]));
+                    i += 2;
+                }
+                '*' => {
+                    toks.push(WildTok::AnySeq);
+                    i += 1;
+                }
+                '?' => {
+                    toks.push(WildTok::AnyOne);
+                    i += 1;
+                }
+                c => {
+                    toks.push(WildTok::Ch(c));
+                    i += 1;
+                }
             }
         }
+        Wildcard { toks }
     }
-    let mut dp = vec![false; t.len() + 1];
-    dp[0] = true;
-    for tok in &toks {
-        let mut next = vec![false; t.len() + 1];
-        match tok {
-            Tok::AnySeq => {
-                let mut seen = false;
-                for (j, slot) in next.iter_mut().enumerate() {
-                    if dp[j] {
-                        seen = true;
+
+    /// この対象を照合するときのステップ数（予算計上用）。
+    fn steps(&self, text: &str) -> u64 {
+        (self.toks.len() as u64 + 1).saturating_mul(text.chars().count() as u64 + 1)
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        let t: Vec<char> = text.chars().map(fold_char).collect();
+        let mut dp = vec![false; t.len() + 1];
+        dp[0] = true;
+        for tok in &self.toks {
+            let mut next = vec![false; t.len() + 1];
+            match tok {
+                WildTok::AnySeq => {
+                    let mut seen = false;
+                    for j in 0..=t.len() {
+                        if dp[j] {
+                            seen = true;
+                        }
+                        next[j] = seen;
                     }
-                    *slot = seen;
+                }
+                WildTok::AnyOne => {
+                    next[1..].copy_from_slice(&dp[..t.len()]);
+                }
+                WildTok::Ch(c) => {
+                    for j in 1..=t.len() {
+                        next[j] = dp[j - 1] && t[j - 1] == *c;
+                    }
                 }
             }
-            Tok::AnyOne => {
-                next[1..].copy_from_slice(&dp[..t.len()]);
-            }
-            Tok::Ch(c) => {
-                for j in 1..=t.len() {
-                    next[j] = dp[j - 1] && t[j - 1] == *c;
-                }
-            }
+            dp = next;
         }
-        dp = next;
+        dp[t.len()]
     }
-    dp[t.len()]
 }
 
 /// 検索値がテキストのワイルドカードならパターン照合、それ以外は通常の比較。
-fn lookup_matches(lookup: &Value, candidate: &Value, wildcard: bool) -> bool {
+fn lookup_matches(lookup: &Value, candidate: &Value, wildcard: Option<&Wildcard>) -> bool {
     if lookup.scalar().is_error() || candidate.scalar().is_error() {
         return false;
     }
-    if wildcard {
-        if let (Value::Text(p), Value::Text(t)) = (lookup.scalar(), candidate.scalar()) {
-            return wildcard_match(p, t);
+    if let Some(w) = wildcard {
+        if let (Value::Text(_), Value::Text(t)) = (lookup.scalar(), candidate.scalar()) {
+            return w.matches(t);
         }
     }
     compare_values(candidate, lookup) == 0
@@ -4653,6 +4844,98 @@ mod tests {
             eval("=SWITCH(1,1,\"ok\",2,SUM(A1:XFD1000,A1:XFD1000))"),
             "ok"
         );
+    }
+
+    #[test]
+    fn review_round2_fixes() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        // SEARCH の start_num（開始位置より後ろだけを対象にする）
+        assert_eq!(eval("=SEARCH(\"*b\",\"ab\",2)"), "2");
+        // 参照演算子の優先順位（算術より高い）
+        assert_eq!(eval("=A1,B1+1"), "2");
+        assert_eq!(eval("=A1:A3 A2:A3%"), "0.02");
+        assert_eq!(eval("=A1 (A1)"), "1");
+        assert!(eval_formula(&bytes, Some("Data"), "=A1 (2)").is_err());
+        // 定義名が定数なら和集合に含めない
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.names.insert("CONSTNAME".to_string(), "2".to_string());
+        assert_eq!(
+            book.eval(Some("Data"), "=SUM((A1,CONSTNAME))")
+                .unwrap()
+                .to_display(),
+            "#VALUE!"
+        );
+        // SUMIF の対象範囲は定義名・全列参照でも展開する
+        book.names
+            .insert("TARGET".to_string(), "Data!$C$1".to_string());
+        assert_eq!(
+            book.eval(Some("Data"), "=SUMIF(A1:A3,\">0\",TARGET)")
+                .unwrap()
+                .to_display(),
+            "9"
+        );
+        assert_eq!(eval("=SUMIF(A1:A3,\">0\",C:C)"), "9");
+        // 不揃いな形状の不一致を検出
+        assert_eq!(eval("=SUMPRODUCT((A1,B1:C1),(A2:B2,C2))"), "#VALUE!");
+        // TEXTJOIN の区切り引数のエラー
+        assert_eq!(eval("=TEXTJOIN(NA(),TRUE,\"a\",\"b\")"), "#N/A");
+        // HLOOKUP は表の左上がエラーでも選択できる
+        assert_eq!(eval("=HLOOKUP(2,{#N/A,2;10,20},2,FALSE)"), "20");
+        // HLOOKUP の既定は近似一致（完全一致なしのキー）
+        assert_eq!(eval("=HLOOKUP(2,A1:B3,2)"), "2");
+        // TEXT の細かい書式
+        assert_eq!(eval("=TEXT(0,\"#\")"), "");
+        assert_eq!(eval("=TEXT(45306,\"mm\")"), "01");
+        assert_eq!(eval("=TEXT(2958465.999999,\"yyyy/mm/dd\")"), "#NUM!");
+        // 時刻書式でない数値文字列は数値として扱う
+        assert_eq!(eval("=HOUR(\"0.5\")"), "12");
+        // 交差・シートエラーの区別
+        assert_eq!(eval("=ROW(A1 B1)"), "#NULL!");
+        assert_eq!(eval("=ROW(Missing!A1 B1)"), "#REF!");
+        // 大文字小文字の正規化が左右対称
+        assert_eq!(eval("=SEARCH(\"İ\",\"İ\")"), "1");
+        // IFNA は #N/A 以外を保持し、配列の代替値にも対応
+        assert_eq!(eval("=IFNA(1/0,5)"), "#DIV/0!");
+        assert_eq!(eval("=SUM(IFNA({#N/A,1},{10,20}))"), "11");
+        // 不揃い和集合の予算境界: 範囲 B1:B2(2) + 和集合(3) + 結果(3) = 8
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.max_eval_cells = 7;
+        assert!(book.eval(Some("Data"), "=(A1,B1:B2)+1").is_err());
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.max_eval_cells = 8;
+        let r = book.eval(Some("Data"), "=(A1,B1:B2)+1");
+        assert!(r.is_ok(), "unexpected: {:?}", r.err());
+        // TEXTJOIN の区切り込み 32,767 / 32,768 文字の境界
+        let ok_len = 32_767 - 1; // 区切り 1 文字 + 中身 ok_len
+        let ok = concat_values(
+            &[
+                Value::Text("a".repeat(ok_len / 2)),
+                Value::Text("b".repeat(ok_len - ok_len / 2)),
+            ],
+            Some(("-", true)),
+        )
+        .unwrap();
+        match ok {
+            Value::Text(t) => assert_eq!(t.chars().count(), 32_767),
+            _ => panic!("expected text"),
+        }
+        let over = concat_values(
+            &[
+                Value::Text("a".repeat(ok_len / 2 + 1)),
+                Value::Text("b".repeat(ok_len - ok_len / 2)),
+            ],
+            Some(("-", true)),
+        )
+        .unwrap_err();
+        assert_eq!(over, "#VALUE!");
+        // STDEV は数値として許容誤差で比較
+        let stdev: f64 = eval("=STDEV.S(1E160,-1E160)").parse().unwrap();
+        let expected = 1.4142135623730951e160;
+        assert!((stdev - expected).abs() / expected < 1e-12);
     }
 
     #[test]
