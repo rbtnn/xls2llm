@@ -836,6 +836,27 @@ mod tests {
     }
 
     #[test]
+    fn loader_enforces_json_cell_budget() {
+        let bytes = std::fs::read(fixture("eval.xlsx")).unwrap();
+        let err = match crate::workbook::load_workbook(&bytes, None, true, Some(10)) {
+            Err(e) => e,
+            Ok(_) => panic!("expected TooLarge"),
+        };
+        assert!(matches!(err, Error::TooLarge(_)));
+        assert!(crate::workbook::load_workbook(&bytes, None, true, Some(1_000_000)).is_ok());
+    }
+
+    #[test]
+    fn formatting_only_far_cells_do_not_count_toward_json_budget() {
+        // A1 に値、XFD1048576 に書式だけのセルがあるシート（使用範囲は A1 のみ）。
+        let bytes = std::fs::read(fixture("farformat.xlsx")).unwrap();
+        let data = crate::workbook::load_workbook(&bytes, None, true, Some(10)).unwrap();
+        assert_eq!(data.sheets.len(), 1);
+        let json = parse_workbook_json(&bytes).unwrap();
+        assert!(json.contains("\"range\":\"A1:A1\""), "{}", json);
+    }
+
+    #[test]
     fn full_column_range_is_clamped_to_used_range() {
         let mut opts = Options::default();
         opts.sheet = Some("シート".to_string());

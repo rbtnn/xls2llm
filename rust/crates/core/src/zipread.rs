@@ -12,6 +12,7 @@ const ZIP64_LOCATOR_SIG: u32 = 0x0706_4b50;
 const CENTRAL_SIG: u32 = 0x0201_4b50;
 const LOCAL_SIG: u32 = 0x0403_4b50;
 const ZIP64_EXTRA_ID: u16 = 0x0001;
+const DIGITAL_SIG: u32 = 0x0505_4b50;
 
 /// 1 エントリの展開後サイズの上限（zip ボム対策）。
 const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
@@ -69,6 +70,24 @@ struct Directory {
     size: u64,
 }
 
+/// EOCD の 20 バイト前が本物の ZIP64 ロケータなら、その位置を返す。
+///
+/// 直前のバイトがたまたまロケータのシグネチャと一致するだけのケース
+/// （例: 65,535 件のアーカイブのコメント末尾）を誤認しないよう、
+/// 参照先の ZIP64 EOCD がロケータより前にありシグネチャも一致することを確かめる。
+fn zip64_locator(data: &[u8], eocd: usize) -> Option<usize> {
+    let pos = eocd.checked_sub(20)?;
+    if u32_at(data, pos) != Some(ZIP64_LOCATOR_SIG) {
+        return None;
+    }
+    let z64 = u64_at(data, pos + 8)?;
+    let z64 = usize::try_from(z64).ok()?;
+    if z64 >= pos || u32_at(data, z64) != Some(ZIP64_EOCD_SIG) {
+        return None;
+    }
+    Some(pos)
+}
+
 fn read_directory(data: &[u8]) -> Result<Directory, String> {
     // EOCD はコメント付きでも末尾 22 + 65535 バイト以内にある。
     let len = data.len();
@@ -106,15 +125,14 @@ fn read_directory(data: &[u8]) -> Result<Directory, String> {
     let mut cd_offset = u32_at(data, eocd + 16).unwrap_or(0) as u64;
 
     // 件数 0xFFFF は「ちょうど 65,535 件の通常アーカイブ」でもあり得るので、
-    // ZIP64 ロケータがある場合だけ ZIP64 として扱う（サイズ・オフセットの
-    // センチネルはロケータ必須）。
-    let has_locator = eocd >= 20 && u32_at(data, eocd - 20) == Some(ZIP64_LOCATOR_SIG);
-    let need_zip64 =
-        cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF || (entries == 0xFFFF && has_locator);
+    // ロケータらしい位置に実在の ZIP64 EOCD を指すロケータがある場合だけ
+    // ZIP64 として扱う（サイズ・オフセットのセンチネルはロケータ必須）。
+    let locator_pos = zip64_locator(data, eocd);
+    let need_zip64 = cd_size == 0xFFFF_FFFF
+        || cd_offset == 0xFFFF_FFFF
+        || (entries == 0xFFFF && locator_pos.is_some());
     if need_zip64 {
-        let locator = eocd
-            .checked_sub(20)
-            .filter(|&p| u32_at(data, p) == Some(ZIP64_LOCATOR_SIG))
+        let locator = locator_pos
             .ok_or_else(|| "zip: ZIP64 end of central directory locator not found".to_string())?;
         // locator: +4 がこの ZIP64 EOCD があるディスク番号、+16 が総ディスク数。
         if u32_at(data, locator + 4) != Some(0) || u32_at(data, locator + 16) != Some(1) {
@@ -320,10 +338,28 @@ pub fn read_entry(data: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
         if rest.len() >= 4 && u32_at(rest, 0) == Some(CENTRAL_SIG) {
             return Err("zip: central directory entry count mismatch".to_string());
         }
+        // ZIP 仕様で許される Digital Signature レコード（0x05054b50）は
+        // 形式と宣言長を検証して読み飛ばす（件数には含まれない）。
+        if rest.len() >= 6 && u32_at(rest, 0) == Some(DIGITAL_SIG) {
+            let sig_len = u16_at(rest, 4).unwrap_or(0) as usize;
+            if rest.len() == 6 + sig_len {
+                return finish_read(target, cd, data, cd_start);
+            }
+            return Err("zip: bad digital signature record".to_string());
+        }
         if rest.iter().any(|&b| b != 0) {
             return Err("zip: trailing bytes in central directory".to_string());
         }
     }
+    finish_read(target, cd, data, cd_start)
+}
+
+fn finish_read(
+    target: Option<(Entry, u16, usize, usize)>,
+    cd: &[u8],
+    data: &[u8],
+    cd_start: usize,
+) -> Result<Option<Vec<u8>>, String> {
     match target {
         Some((entry, flags, name_at, name_len)) => {
             let entry_name = &cd[name_at..name_at + name_len];
@@ -546,6 +582,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(got, b"zip64-entry-payload".repeat(3));
+    }
+
+    #[test]
+    fn accepts_digital_signature_record() {
+        // セントラルディレクトリ末尾の Digital Signature レコード（0x05054b50）を許容する。
+        let zip = SAMPLE_ZIP.to_vec();
+        let eocd = eocd_offset(&zip);
+        let mut record = Vec::new();
+        record.extend_from_slice(&DIGITAL_SIG.to_le_bytes());
+        record.extend_from_slice(&0u16.to_le_bytes());
+        let cd_size = u32::from_le_bytes([
+            zip[eocd + 12],
+            zip[eocd + 13],
+            zip[eocd + 14],
+            zip[eocd + 15],
+        ]);
+        let mut out = zip[..eocd].to_vec();
+        out.extend_from_slice(&record);
+        out.extend_from_slice(&zip[eocd..]);
+        let new_eocd = eocd + record.len();
+        out[new_eocd + 12..new_eocd + 16]
+            .copy_from_slice(&(cd_size + record.len() as u32).to_le_bytes());
+        let got = read_entry(&out, "xl/vbaProject.bin").unwrap().unwrap();
+        assert_eq!(got, b"vba-project-bytes".repeat(4));
     }
 
     #[test]

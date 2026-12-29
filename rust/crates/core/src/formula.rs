@@ -202,14 +202,14 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < chars.len() {
-        // End トークンは数えない（実トークンが MAX_FORMULA_TOKENS 個まで）。
-        if out.len() >= MAX_FORMULA_TOKENS {
-            return Err(LIMIT_ERROR.to_string());
-        }
         let c = chars[i];
         if c.is_whitespace() {
             i += 1;
             continue;
+        }
+        // End トークンは数えない（実トークンが MAX_FORMULA_TOKENS 個まで）。
+        if out.len() >= MAX_FORMULA_TOKENS {
+            return Err(LIMIT_ERROR.to_string());
         }
         if c == '"' {
             i += 1;
@@ -847,6 +847,29 @@ impl FormulaBook {
         self.eval_node(&node, &sheet_name)
     }
 
+    /// 定義名が参照（セル・範囲）に解決されるか。定数の定義名は `false`。
+    fn name_is_reference(&self, name: &str) -> bool {
+        let mut current = name.to_ascii_uppercase();
+        for _ in 0..8 {
+            let Some(formula) = self.names.get(&current) else {
+                return false;
+            };
+            let text = formula.trim().trim_start_matches('=');
+            let Ok(toks) = lex(text) else {
+                return false;
+            };
+            let Ok(ast) = Parser::new(toks).parse() else {
+                return false;
+            };
+            match &ast {
+                Node::Ref(_) => return true,
+                Node::Name(inner) => current = inner.to_ascii_uppercase(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// 展開するセル数を累計予算に加える（上限超過は評価制限エラー）。
     fn charge_cells(&mut self, cells: u64) -> Result<(), String> {
         charge(&mut self.expanded_cells, cells, self.max_eval_cells)
@@ -1259,10 +1282,15 @@ impl FormulaBook {
                 return Ok(Value::err(&code));
             }
         }
-        // 参照（セル・名前定義）由来の引数は範囲と同じ扱いにする（SUM(A1) の文字列を無視）。
+        // 参照（セル・定義名）由来の引数は範囲と同じ扱いにする（SUM(A1) の文字列を無視）。
+        // 定義名は参照に解決されるものだけを参照扱いにする（定数の定義名は対象外）。
         let from_ref: Vec<bool> = args
             .iter()
-            .map(|a| matches!(a, Node::Ref(_) | Node::Name(_)))
+            .map(|a| match a {
+                Node::Ref(_) => true,
+                Node::Name(n) => self.name_is_reference(n),
+                _ => false,
+            })
             .collect();
         // 平坦化が必要な関数だけ、確保前にセル数を予算へ計上してから実体化する。
         let needs_flat = matches!(
@@ -1761,8 +1789,11 @@ fn lookup(
                 return Ok(Value::err("#VALUE!"));
             }
             let lookup = vals[0].to_scalar();
-            // 検索値そのものがエラーなら伝播する。
+            // 検索値・検索範囲そのもののエラーは、第 3 引数の変換より先に伝播する。
             if let Value::Error(e) = &lookup {
+                return Ok(Value::err(e));
+            }
+            if let Value::Error(e) = &vals[1] {
                 return Ok(Value::err(e));
             }
             let match_type = if vals.len() >= 3 {
@@ -2744,6 +2775,59 @@ mod tests {
         // VALUE の非有限も #NUM!
         assert_eq!(eval("=IFERROR(VALUE(\"1e999\"),0)"), "0");
         assert_eq!(eval("=VALUE(\"1e999\")"), "#NUM!");
+    }
+
+    #[test]
+    fn match_error_priority_and_defined_name_provenance() {
+        // 第 2 引数そのもののエラーは第 3 引数の変換より先に返す
+        assert_eq!(eval("=MATCH(1,NA(),1/0)"), "#N/A");
+        // 定義名が定数なら参照扱いしない（"02" は数値に変換される）
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.names
+            .insert("TEXTCONST".to_string(), "\"02\"".to_string());
+        assert_eq!(
+            book.eval(Some("Data"), "=SUM(INDEX(TextConst,1))")
+                .unwrap()
+                .to_display(),
+            "2"
+        );
+        // 参照に解決される定義名は参照扱い（範囲内の文字列は無視）
+        assert_eq!(
+            book.eval(Some("Data"), "=SUM(INDEX(MyRange,1))")
+                .unwrap()
+                .to_display(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn token_limit_boundary_and_iferror_shape_mismatch() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        // 4096 トークン（SUM + 2047 引数）は通り、4098 トークンは上限超過
+        let ok = format!("=SUM({})", vec!["1"; 2047].join(","));
+        assert_eq!(eval_formula(&bytes, Some("Data"), &ok).unwrap(), "2047");
+        let too_many = format!("=SUM({})", vec!["1"; 2048].join(","));
+        let err = eval_formula(&bytes, Some("Data"), &too_many).unwrap_err();
+        assert!(err.to_string().contains("limit"), "{}", err);
+        // 形状不一致の IFERROR は結果を作らないので追加の予算を要求しない
+        // （引数の評価で 2 + 3 = 5、結果を作るなら +2 で 7 になる予算 6 で確認）
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.max_eval_cells = 6;
+        assert_eq!(
+            book.eval(Some("Data"), "=IFERROR({#N/A,1},{1,2,3})")
+                .unwrap()
+                .to_display(),
+            "#N/A"
+        );
     }
 
     #[test]

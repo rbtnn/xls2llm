@@ -83,58 +83,137 @@ pub(crate) struct WorkbookData {
     pub form_controls_error: Option<String>,
 }
 
-/// xlsx / xlsb はセルをストリーミングで走査し、値と数式の実際の終端座標を返す。
+struct StreamedSheet {
+    range: calamine::Range<Data>,
+    formulas: Option<calamine::Range<String>>,
+}
+
+/// 終端座標を更新し、A1 からの矩形セル数が上限を超えたら `TooLarge` にする。
+fn check_streamed_end(
+    end: &mut Option<(u32, u32)>,
+    pos: (u32, u32),
+    sheet: &str,
+    base: u64,
+    limit: u64,
+) -> Result<(), Error> {
+    let e = match *end {
+        Some(e) => (e.0.max(pos.0), e.1.max(pos.1)),
+        None => pos,
+    };
+    *end = Some(e);
+    let cells = (e.0 as u64 + 1).saturating_mul(e.1 as u64 + 1);
+    let total = base.saturating_add(cells);
+    if total > limit {
+        return Err(Error::TooLarge(format!(
+            "sheet `{}` expands to {} cells (limit {})",
+            sheet, total, limit
+        )));
+    }
+    Ok(())
+}
+
+/// xlsx / xlsb のシートをストリーミングで読み、密な `Range` を自分で作る。
 ///
-/// 宣言された `<dimension>` / `BrtWsDim` は過少・過大・欠落があり得るため使わない。
-/// 走査できない形式・失敗時は `None`（呼び出し側で密化後に判定する）。
-fn sheet_end_without_loading<RS: std::io::Read + std::io::Seek>(
+/// 値も数式もない（書式だけの）セルは数えない。走査中に上限を超えた時点で打ち切る。
+/// 対象外の形式は `Ok(None)`（呼び出し側で `worksheet_range` を使う）。
+fn read_sheet_streaming<RS: std::io::Read + std::io::Seek>(
     wb: &mut calamine::Sheets<RS>,
     name: &str,
-) -> Option<(u32, u32)> {
-    use calamine::Sheets;
-    let mut end: Option<(u32, u32)> = None;
-    let mut note = |pos: (u32, u32)| {
-        end = Some(match end {
-            Some(e) => (e.0.max(pos.0), e.1.max(pos.1)),
-            None => pos,
-        });
-    };
+    base: u64,
+    limit: u64,
+) -> Result<Option<StreamedSheet>, Error> {
+    use calamine::{Cell, DataRef, Sheets};
     match wb {
         Sheets::Xlsx(x) => {
-            let mut reader = x.worksheet_cells_reader(name).ok()?;
+            let mut reader = match x.worksheet_cells_reader(name) {
+                Ok(r) => r,
+                Err(_) => return Ok(None),
+            };
+            let mut values: Vec<Cell<Data>> = Vec::new();
+            let mut formulas: Vec<Cell<String>> = Vec::new();
+            let mut end: Option<(u32, u32)> = None;
             loop {
                 match reader.next_cell_with_formula() {
-                    Ok(Some(cell)) => note(cell.pos),
+                    Ok(Some(cell)) => {
+                        let has_value = !matches!(cell.value, DataRef::Empty);
+                        let formula = cell.formula.filter(|f| !f.trim().is_empty());
+                        if !has_value && formula.is_none() {
+                            // 書式だけのセルは密化側の範囲に含まれない。
+                            continue;
+                        }
+                        check_streamed_end(&mut end, cell.pos, name, base, limit)?;
+                        if has_value {
+                            values.push(Cell::new(cell.pos, Data::from(cell.value)));
+                        }
+                        if let Some(f) = formula {
+                            formulas.push(Cell::new(cell.pos, f));
+                        }
+                    }
                     Ok(None) => break,
-                    Err(_) => return None,
+                    Err(_) => return Ok(None),
                 }
             }
+            let range =
+                calamine::Range::from_sparse(values).map_err(|e| Error::TooLarge(e.to_string()))?;
+            let formulas = calamine::Range::from_sparse(formulas)
+                .map_err(|e| Error::TooLarge(e.to_string()))?;
+            Ok(Some(StreamedSheet {
+                range,
+                formulas: Some(formulas),
+            }))
         }
         Sheets::Xlsb(x) => {
+            let mut values: Vec<Cell<Data>> = Vec::new();
+            let mut formulas: Vec<Cell<String>> = Vec::new();
+            let mut end: Option<(u32, u32)> = None;
             {
-                let mut reader = x.worksheet_cells_reader(name).ok()?;
+                let mut reader = match x.worksheet_cells_reader(name) {
+                    Ok(r) => r,
+                    Err(_) => return Ok(None),
+                };
                 loop {
                     match reader.next_cell() {
-                        Ok(Some(cell)) => note(cell.get_position()),
+                        Ok(Some(cell)) => {
+                            if matches!(cell.get_value(), DataRef::Empty) {
+                                continue;
+                            }
+                            check_streamed_end(&mut end, cell.get_position(), name, base, limit)?;
+                            let pos = cell.get_position();
+                            let value = Data::from(cell.get_value().clone());
+                            values.push(Cell::new(pos, value));
+                        }
                         Ok(None) => break,
-                        Err(_) => return None,
+                        Err(_) => return Ok(None),
                     }
                 }
             }
-            {
-                let mut reader = x.worksheet_cells_reader(name).ok()?;
+            // 数式は別パス。失敗しても値の上限判定は済んでいるので数式なしにする。
+            if let Ok(mut reader) = x.worksheet_cells_reader(name) {
                 loop {
                     match reader.next_formula() {
-                        Ok(Some(cell)) => note(cell.get_position()),
+                        Ok(Some(cell)) => {
+                            if cell.get_value().trim().is_empty() {
+                                continue;
+                            }
+                            check_streamed_end(&mut end, cell.get_position(), name, base, limit)?;
+                            formulas.push(cell);
+                        }
                         Ok(None) => break,
-                        Err(_) => return None,
+                        Err(_) => break,
                     }
                 }
             }
+            let range =
+                calamine::Range::from_sparse(values).map_err(|e| Error::TooLarge(e.to_string()))?;
+            let formulas = calamine::Range::from_sparse(formulas)
+                .map_err(|e| Error::TooLarge(e.to_string()))?;
+            Ok(Some(StreamedSheet {
+                range,
+                formulas: Some(formulas),
+            }))
         }
-        _ => return None,
+        _ => Ok(None),
     }
-    end
 }
 
 /// ブックを読み、`selected` があればそのシートだけを `sheets` に入れる。
@@ -241,33 +320,32 @@ pub(crate) fn load_workbook(
             .find(|(n, _, _)| n == &name)
             .map(|(_, t, v)| (format!("{:?}", t), format!("{:?}", v)))
             .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
-        // 密な Range を確保する前に、分かる形式（xlsx / xlsb）では上限を判定する。
-        if let Some(limit) = max_cells {
-            if let Some(end) = sheet_end_without_loading(&mut wb, &name) {
-                let cells = (end.0 as u64 + 1).saturating_mul(end.1 as u64 + 1);
-                let total = expanded_cells.saturating_add(cells);
-                if total > limit {
-                    return Err(Error::TooLarge(format!(
-                        "sheet `{}` expands to {} cells (limit {})",
-                        name, total, limit
-                    )));
-                }
-            }
-        }
-        let range = match wb.worksheet_range(&name) {
-            Ok(range) => range,
-            Err(e) => {
-                sheets.push(SheetData {
-                    name,
-                    kind,
-                    visibility,
-                    content: None,
-                    read_error: Some(e.to_string()),
-                });
-                continue;
+        // JSON など上限付きの読み込みでは、xlsx / xlsb をストリーミングで読んで
+        // 密な Range を作る前に上限を判定する（書式だけのセルは数えない）。
+        let streamed = match max_cells {
+            Some(limit) => read_sheet_streaming(&mut wb, &name, expanded_cells, limit)?,
+            None => None,
+        };
+        let (range, formulas) = match streamed {
+            Some(sheet) => (sheet.range, sheet.formulas),
+            None => {
+                let range = match wb.worksheet_range(&name) {
+                    Ok(range) => range,
+                    Err(e) => {
+                        sheets.push(SheetData {
+                            name,
+                            kind,
+                            visibility,
+                            content: None,
+                            read_error: Some(e.to_string()),
+                        });
+                        continue;
+                    }
+                };
+                let formulas = wb.worksheet_formula(&name).ok();
+                (range, formulas)
             }
         };
-        let formulas = wb.worksheet_formula(&name).ok();
         let bounds = union_bounds(&range, formulas.as_ref());
         if let (Some(limit), Some((_, end))) = (max_cells, bounds) {
             // JSON は A1 から使用範囲までを矩形で展開する。
