@@ -844,6 +844,12 @@ mod tests {
         };
         assert!(matches!(err, Error::TooLarge(_)));
         assert!(crate::workbook::load_workbook(&bytes, None, true, Some(1_000_000)).is_ok());
+        // 複数シートの累計: Data 11x11 = 121、Other 1x2 = 2 → 合計 123。
+        assert!(crate::workbook::load_workbook(&bytes, None, true, Some(123)).is_ok());
+        assert!(matches!(
+            crate::workbook::load_workbook(&bytes, None, true, Some(122)),
+            Err(Error::TooLarge(_))
+        ));
     }
 
     #[test]

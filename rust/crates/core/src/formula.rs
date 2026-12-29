@@ -848,9 +848,15 @@ impl FormulaBook {
     }
 
     /// 定義名が参照（セル・範囲）に解決されるか。定数の定義名は `false`。
+    ///
+    /// 値の評価と同じく、別名の連鎖を循環検出と深さ上限付きでたどる。
     fn name_is_reference(&self, name: &str) -> bool {
         let mut current = name.to_ascii_uppercase();
-        for _ in 0..8 {
+        let mut visited: HashSet<String> = HashSet::new();
+        for _ in 0..MAX_FORMULA_DEPTH {
+            if !visited.insert(current.clone()) {
+                return false;
+            }
             let Some(formula) = self.names.get(&current) else {
                 return false;
             };
@@ -2828,6 +2834,40 @@ mod tests {
                 .to_display(),
             "#N/A"
         );
+    }
+
+    #[test]
+    fn long_defined_name_alias_chain_keeps_provenance() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        // N0 -> N1 -> ... -> N9 -> A1（A1 は文字列 "02" のセル）ではなく
+        // 文字列セルを参照する名前の連鎖を作る（types.xlsx の A1 相当は eval.xlsx の B1）。
+        book.names.insert("N9".to_string(), "Data!$B$1".to_string());
+        for i in (0..9).rev() {
+            book.names.insert(format!("N{}", i), format!("=N{}", i + 1));
+        }
+        // B1 は文字列 "Hello" なので、参照として扱われれば SUM は無視して 0 になる。
+        assert_eq!(
+            book.eval(Some("Data"), "=SUM(INDEX(N0,1))")
+                .unwrap()
+                .to_display(),
+            "0"
+        );
+    }
+
+    #[test]
+    fn lex_allows_trailing_whitespace_at_token_limit() {
+        // 4096 トークン（SUM + 2047 引数）ちょうどに末尾空白を付けても通る。
+        let at_limit = format!("SUM({})   ", vec!["1"; 2047].join(","));
+        assert!(lex(&at_limit).is_ok());
+        // 4097 トークン（1 つ多い）は上限超過。
+        let over = format!("SUM({})", vec!["1"; 2048].join(","));
+        let err = lex(&over).unwrap_err();
+        assert!(err.contains("limit"), "{}", err);
     }
 
     #[test]

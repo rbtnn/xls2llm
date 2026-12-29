@@ -80,9 +80,22 @@ fn zip64_locator(data: &[u8], eocd: usize) -> Option<usize> {
     if u32_at(data, pos) != Some(ZIP64_LOCATOR_SIG) {
         return None;
     }
-    let z64 = u64_at(data, pos + 8)?;
-    let z64 = usize::try_from(z64).ok()?;
+    let z64 = usize::try_from(u64_at(data, pos + 8)?).ok()?;
     if z64 >= pos || u32_at(data, z64) != Some(ZIP64_EOCD_SIG) {
+        return None;
+    }
+    // ZIP64 EOCD の宣言サイズ（+4、それ以降のバイト数）が最小 44 以上で、
+    // 本体がロケータの直前で終わること。
+    let size = u64_at(data, z64 + 4)?;
+    if size < 44 {
+        return None;
+    }
+    let end = (z64 as u64).checked_add(12)?.checked_add(size)?;
+    if end != pos as u64 {
+        return None;
+    }
+    // 単一ディスクのロケータだけを受け付ける。
+    if u32_at(data, pos + 16) != Some(1) {
         return None;
     }
     Some(pos)
