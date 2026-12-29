@@ -1,43 +1,21 @@
-use calamine::{open_workbook_auto_from_rs, Data, Reader, SheetType, SheetVisible};
+use calamine::Data;
 use std::fmt::Write as FmtWrite;
 
 use crate::cellref::{cell_ref, column_name, parse_a1, parse_col};
 use crate::json::Json;
+use crate::workbook::load_workbook;
 
 pub mod formula;
 mod cellref;
 pub mod json;
 pub mod vba;
 pub mod vba_lint;
+mod workbook;
 pub mod xls_forms;
 mod zipread;
 
 pub const DEFAULT_MAX_ROWS: usize = 500;
 pub const DEFAULT_MAX_COLS: usize = 100;
-
-/// calamine 0.41 の `worksheet_range` はキャッシュ値のない数式セルを
-/// 範囲に含めないため、値の範囲と数式の範囲の和集合を表示範囲とする。
-fn union_bounds(
-    range: &calamine::Range<Data>,
-    formula: Option<&calamine::Range<String>>,
-) -> Option<((u32, u32), (u32, u32))> {
-    let mut bounds = match (range.start(), range.end()) {
-        (Some(s), Some(e)) => Some((s, e)),
-        _ => None,
-    };
-    if let Some(f) = formula {
-        if let (Some(s), Some(e)) = (f.start(), f.end()) {
-            bounds = Some(match bounds {
-                Some((bs, be)) => (
-                    (bs.0.min(s.0), bs.1.min(s.1)),
-                    (be.0.max(e.0), be.1.max(e.1)),
-                ),
-                None => (s, e),
-            });
-        }
-    }
-    bounds
-}
 
 pub struct Options {
     pub sheet: Option<String>,
@@ -66,79 +44,23 @@ pub fn render_workbook(
     file_name: &str,
     opts: &Options,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))?;
+    let data = load_workbook(bytes, opts.sheet.as_deref(), opts.include_vba)?;
     let file_name = if file_name.is_empty() {
         "workbook"
     } else {
         file_name
     };
-    let sheets_meta: Vec<(String, SheetType, SheetVisible)> = wb
-        .sheets_metadata()
-        .iter()
-        .map(|s| (s.name.clone(), s.typ, s.visible))
-        .collect();
-    let all_sheet_names = wb.sheet_names();
-    let defined_names: Vec<(String, String)> = wb
-        .defined_names()
-        .iter()
-        .map(|(n, r)| (n.clone(), r.clone()))
-        .collect();
-
-    if let Some(ref wanted) = opts.sheet {
-        if !all_sheet_names.iter().any(|n| n == wanted) {
-            return Err(format!("sheet not found: {}", wanted).into());
-        }
-    }
-
-    let mut vba_meta_warning: Option<String> = None;
-    let vba_meta = match vba::read_vba_metadata(bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            vba_meta_warning = Some(e);
-            None
-        }
-    };
-    let vba_result = wb.vba_project();
-    let has_vba = matches!(vba_result, Ok(Some(_))) || vba_meta.is_some();
-    let mut vba_refs: Vec<(String, String, String)> = Vec::new();
-    let mut vba_modules: Vec<(String, String, Option<vba::VbaModuleMeta>)> = Vec::new();
-    let mut vba_error: Option<String> = None;
-    if opts.include_vba {
-        match vba_result {
-            Ok(Some(project)) => {
-                for r in project.get_references() {
-                    vba_refs.push((
-                        r.name.clone(),
-                        r.description.clone(),
-                        r.path.to_string_lossy().to_string(),
-                    ));
-                }
-                for name in project.get_module_names() {
-                    let code = project.get_module(name).unwrap_or_default();
-                    let meta = vba_meta.as_ref().and_then(|p| {
-                        p.modules
-                            .iter()
-                            .find(|m| m.name == name || m.stream == name)
-                            .cloned()
-                    });
-                    vba_modules.push((name.to_string(), code, meta));
-                }
-            }
-            Ok(None) => {}
-            Err(e) => vba_error = Some(e.to_string()),
-        }
-    }
 
     let mut out = String::new();
     let _ = writeln!(&mut out, "---");
     let _ = writeln!(&mut out, "format: xls2llm/v1");
     let _ = writeln!(&mut out, "source: {}", yaml_scalar(file_name));
-    let _ = writeln!(&mut out, "sheets: {}", all_sheet_names.len());
-    let _ = writeln!(&mut out, "defined_names: {}", defined_names.len());
+    let _ = writeln!(&mut out, "sheets: {}", data.sheet_count);
+    let _ = writeln!(&mut out, "defined_names: {}", data.defined_names.len());
     let _ = writeln!(
         &mut out,
         "has_vba: {}",
-        if has_vba { "true" } else { "false" }
+        if data.vba.has_vba { "true" } else { "false" }
     );
     let _ = writeln!(&mut out, "---");
     let _ = writeln!(&mut out);
@@ -147,63 +69,29 @@ pub fn render_workbook(
     let _ = writeln!(&mut out, "## Summary");
     let _ = writeln!(&mut out);
     let _ = writeln!(&mut out, "- Source: `{}`", file_name);
-    let _ = writeln!(&mut out, "- Sheets: {}", all_sheet_names.len());
-    let _ = writeln!(&mut out, "- Defined names: {}", defined_names.len());
+    let _ = writeln!(&mut out, "- Sheets: {}", data.sheet_count);
+    let _ = writeln!(&mut out, "- Defined names: {}", data.defined_names.len());
     let _ = writeln!(
         &mut out,
         "- VBA: {}",
-        if has_vba {
-            format!("yes ({} modules)", vba_modules.len())
+        if data.vba.has_vba {
+            format!("yes ({} modules)", data.vba.modules.len())
         } else {
             "none".to_string()
         }
     );
     let _ = writeln!(&mut out);
 
-    let selected: Vec<String> = match opts.sheet {
-        Some(ref name) => vec![name.clone()],
-        None => all_sheet_names.clone(),
-    };
+    let mut warnings = data.warnings.clone();
 
-    let mut warnings: Vec<String> = Vec::new();
-    if let Some(ref e) = vba_error {
-        warnings.push(format!("VBA project could not be read: {}", e));
-    }
-    if let Some(ref e) = vba_meta_warning {
-        warnings.push(format!("VBA metadata could not be read: {}", e));
-    }
-
-    let form_controls = if xls_forms::is_xls_cfb_bytes(bytes) {
-        match xls_forms::read_xls_form_controls_bytes(bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                warnings.push(format!("XLS form controls could not be read: {}", e));
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
-    for name in selected {
-        let (typ, visible) = sheets_meta
-            .iter()
-            .find(|(n, _, _)| n == &name)
-            .map(|(_, t, v)| (format!("{:?}", t), format!("{:?}", v)))
-            .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
-
-        let range = match wb.worksheet_range(&name) {
-            Ok(r) => r,
-            Err(e) => {
-                warnings.push(format!("Sheet `{}` could not be read: {}", name, e));
-                continue;
-            }
+    for sheet in &data.sheets {
+        let content = match sheet.content.as_ref() {
+            Some(content) => content,
+            None => continue,
         };
-
-        // 表示範囲の計算には数式セルの位置も必要（--no-formulas でも範囲は変わらない）
-        let formula_bounds = wb.worksheet_formula(&name).ok();
-        let formula_range = if opts.include_formulas {
-            formula_bounds.as_ref()
+        let range = &content.range;
+        let formulas = if opts.include_formulas {
+            content.formulas.as_ref()
         } else {
             None
         };
@@ -213,14 +101,14 @@ pub fn render_workbook(
         let mut r2;
         let mut c2;
         if let Some(ref spec) = opts.range {
-            let parsed = match parse_range_spec(spec, &defined_names) {
+            let parsed = match parse_range_spec(spec, &data.defined_names) {
                 Some(v) => v,
                 None => {
                     warnings.push(format!("Invalid --range: {}", spec));
                     continue;
                 }
             };
-            let (sr1, sc1, sr2, sc2) = match union_bounds(&range, formula_bounds.as_ref()) {
+            let (sr1, sc1, sr2, sc2) = match content.bounds {
                 Some((s, e)) => (s.0, s.1, e.0, e.1),
                 None => (0, 0, 0, 0),
             };
@@ -229,18 +117,18 @@ pub fn render_workbook(
             r2 = parsed.r2.unwrap_or(sr2);
             c2 = parsed.c2.unwrap_or(sc2);
         } else {
-            match union_bounds(&range, formula_bounds.as_ref()) {
+            match content.bounds {
                 Some((s, e)) => {
                     r1 = s.0;
                     c1 = s.1;
                     r2 = e.0;
                     c2 = e.1;
                 }
-                _ => {
-                    let _ = writeln!(&mut out, "## Sheet: {}", name);
+                None => {
+                    let _ = writeln!(&mut out, "## Sheet: {}", sheet.name);
                     let _ = writeln!(&mut out);
-                    let _ = writeln!(&mut out, "- Type: {}", typ);
-                    let _ = writeln!(&mut out, "- Visibility: {}", visible);
+                    let _ = writeln!(&mut out, "- Type: {}", sheet.kind);
+                    let _ = writeln!(&mut out, "- Visibility: {}", sheet.visibility);
                     let _ = writeln!(&mut out, "- Range: (empty)");
                     let _ = writeln!(&mut out);
                     continue;
@@ -268,10 +156,10 @@ pub fn render_workbook(
             cols_truncated = true;
         }
 
-        let _ = writeln!(&mut out, "## Sheet: {}", name);
+        let _ = writeln!(&mut out, "## Sheet: {}", sheet.name);
         let _ = writeln!(&mut out);
-        let _ = writeln!(&mut out, "- Type: {}", typ);
-        let _ = writeln!(&mut out, "- Visibility: {}", visible);
+        let _ = writeln!(&mut out, "- Type: {}", sheet.kind);
+        let _ = writeln!(&mut out, "- Visibility: {}", sheet.visibility);
         let _ = writeln!(
             &mut out,
             "- Range: {}:{}",
@@ -306,16 +194,12 @@ pub fn render_workbook(
             for c in c1..=c2 {
                 let _ = write!(&mut out, "\t");
                 let value = range.get_value((r, c));
-                let formula = formula_range
+                let formula = formulas
                     .and_then(|fr| fr.get_value((r, c)))
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty());
                 let text = if let Some(f) = formula {
-                    if f.starts_with('=') {
-                        f.to_string()
-                    } else {
-                        format!("={}", f)
-                    }
+                    formula_text(f)
                 } else {
                     value.map(data_text).unwrap_or_default()
                 };
@@ -330,18 +214,13 @@ pub fn render_workbook(
         if opts.include_formulas {
             for r in r1..=r2 {
                 for c in c1..=c2 {
-                    if let Some(f) = formula_range
+                    if let Some(f) = formulas
                         .and_then(|fr| fr.get_value((r, c)))
                         .map(|s| s.trim())
                         .filter(|s| !s.is_empty())
                     {
                         let cached = range.get_value((r, c)).map(data_text).unwrap_or_default();
-                        let f = if f.starts_with('=') {
-                            f.to_string()
-                        } else {
-                            format!("={}", f)
-                        };
-                        formula_rows.push((cell_ref(r, c), f, cached));
+                        formula_rows.push((cell_ref(r, c), formula_text(f), cached));
                     }
                 }
             }
@@ -364,7 +243,8 @@ pub fn render_workbook(
         }
     }
 
-    let controls: Vec<&xls_forms::XlsFormControl> = form_controls
+    let controls: Vec<&xls_forms::XlsFormControl> = data
+        .form_controls
         .iter()
         .filter(|c| match opts.sheet {
             Some(ref n) => c.sheet == *n,
@@ -402,12 +282,12 @@ pub fn render_workbook(
         let _ = writeln!(&mut out);
     }
 
-    if !defined_names.is_empty() {
+    if !data.defined_names.is_empty() {
         let _ = writeln!(&mut out, "## Defined Names");
         let _ = writeln!(&mut out);
         let _ = writeln!(&mut out, "| Name | Ref |");
         let _ = writeln!(&mut out, "|---|---|");
-        for (name, reference) in &defined_names {
+        for (name, reference) in &data.defined_names {
             let _ = writeln!(
                 &mut out,
                 "| {} | `{}` |",
@@ -418,21 +298,11 @@ pub fn render_workbook(
         let _ = writeln!(&mut out);
     }
 
-    let vba_diagnostics = if opts.include_vba {
-        let sources: Vec<(String, String)> = vba_modules
-            .iter()
-            .map(|(name, code, _)| (name.clone(), code.clone()))
-            .collect();
-        vba_lint::analyze_modules(&sources)
-    } else {
-        Vec::new()
-    };
-
-    if has_vba && opts.include_vba {
+    if data.vba.has_vba && opts.include_vba {
         let _ = writeln!(&mut out, "## VBA Project");
         let _ = writeln!(&mut out);
-        let _ = writeln!(&mut out, "- Modules: {}", vba_modules.len());
-        if let Some(ref meta) = vba_meta {
+        let _ = writeln!(&mut out, "- Modules: {}", data.vba.modules.len());
+        if let Some(ref meta) = data.vba.meta {
             let _ = writeln!(&mut out, "- Code page: {}", meta.code_page);
             if !meta.project_name.is_empty() {
                 let _ = writeln!(
@@ -442,9 +312,9 @@ pub fn render_workbook(
                 );
             }
         }
-        if !vba_refs.is_empty() {
+        if !data.vba.references.is_empty() {
             let _ = writeln!(&mut out, "- References:");
-            for (name, desc, path) in &vba_refs {
+            for (name, desc, path) in &data.vba.references {
                 let _ = writeln!(
                     &mut out,
                     "  - `{}` — {}",
@@ -454,12 +324,12 @@ pub fn render_workbook(
             }
         }
         let _ = writeln!(&mut out);
-        for (name, code, meta) in &vba_modules {
-            let _ = writeln!(&mut out, "### Module: {}", name);
+        for module in &data.vba.modules {
+            let _ = writeln!(&mut out, "### Module: {}", module.name);
             let _ = writeln!(&mut out);
-            let _ = writeln!(&mut out, "- Name: `{}`", md_escape_inline(name));
-            if let Some(m) = meta {
-                if !m.stream.is_empty() && m.stream != *name {
+            let _ = writeln!(&mut out, "- Name: `{}`", md_escape_inline(&module.name));
+            if let Some(m) = &module.meta {
+                if !m.stream.is_empty() && m.stream != module.name {
                     let _ = writeln!(&mut out, "- Stream: `{}`", md_escape_inline(&m.stream));
                 }
                 let _ = writeln!(&mut out, "- Kind: {}", vba::module_kind_name(m.kind));
@@ -471,6 +341,7 @@ pub fn render_workbook(
                     let _ = writeln!(&mut out, "- Private: true");
                 }
             }
+            let code = &module.code;
             let _ = writeln!(&mut out, "- Lines: {}", code.lines().count());
             let _ = writeln!(&mut out);
             let fence = code_fence(code);
@@ -484,12 +355,13 @@ pub fn render_workbook(
         }
     }
 
-    if opts.include_vba && !vba_modules.is_empty() {
-        let errors = vba_diagnostics
+    if opts.include_vba && !data.vba.modules.is_empty() {
+        let diagnostics = &data.vba.diagnostics;
+        let errors = diagnostics
             .iter()
             .filter(|d| d.severity == "error")
             .count();
-        let warnings_count = vba_diagnostics
+        let warnings_count = diagnostics
             .iter()
             .filter(|d| d.severity == "warning")
             .count();
@@ -497,13 +369,13 @@ pub fn render_workbook(
         let _ = writeln!(&mut out);
         let _ = writeln!(&mut out, "- Errors: {}", errors);
         let _ = writeln!(&mut out, "- Warnings: {}", warnings_count);
-        if vba_diagnostics.is_empty() {
+        if diagnostics.is_empty() {
             let _ = writeln!(&mut out, "- Diagnostics: none");
         } else {
             let _ = writeln!(&mut out);
             let _ = writeln!(&mut out, "| Module | Line | Severity | Code | Message |");
             let _ = writeln!(&mut out, "|---|---|---|---|---|");
-            for d in &vba_diagnostics {
+            for d in diagnostics {
                 let _ = writeln!(
                     &mut out,
                     "| {} | {} | {} | {} | {} |",
@@ -528,6 +400,15 @@ pub fn render_workbook(
     }
 
     Ok(out)
+}
+
+/// セルの数式を表示用の文字列にする（先頭の `=` を補う）。
+fn formula_text(f: &str) -> String {
+    if f.starts_with('=') {
+        f.to_string()
+    } else {
+        format!("={}", f)
+    }
 }
 
 fn data_text(v: &Data) -> String {
@@ -672,98 +553,18 @@ pub fn form_control_json(c: &xls_forms::XlsFormControl) -> Json {
 /// `rows` contains values only (null for empty cells), matching a 2-D
 /// worksheet view. Formulas and form controls are exposed separately.
 pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
-    let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))?;
-    let sheets_meta: Vec<(String, SheetType, SheetVisible)> = wb
-        .sheets_metadata()
-        .iter()
-        .map(|s| (s.name.clone(), s.typ, s.visible))
-        .collect();
-    let sheet_names = wb.sheet_names();
-    let defined_names: Vec<(String, String)> = wb
-        .defined_names()
-        .iter()
-        .map(|(n, r)| (n.clone(), r.clone()))
-        .collect();
-
-    let mut warnings: Vec<String> = Vec::new();
-    let form_controls = if xls_forms::is_xls_cfb_bytes(bytes) {
-        match xls_forms::read_xls_form_controls_bytes(bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                warnings.push(format!("XLS form controls could not be read: {}", e));
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
-    let vba_meta = match vba::read_vba_metadata(bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            warnings.push(format!("VBA metadata could not be read: {}", e));
-            None
-        }
-    };
-    let mut vba_references: Vec<Json> = Vec::new();
-    let mut vba_modules: Vec<Json> = Vec::new();
-    let mut vba_sources: Vec<(String, String)> = Vec::new();
-    let vba_result = wb.vba_project();
-    let has_vba = matches!(vba_result, Ok(Some(_))) || vba_meta.is_some();
-    match vba_result {
-        Ok(Some(project)) => {
-            for r in project.get_references() {
-                vba_references.push(Json::object(vec![
-                    ("name", Json::str(r.name.clone())),
-                    ("description", Json::str(r.description.clone())),
-                    ("path", Json::str(r.path.to_string_lossy().to_string())),
-                ]));
-            }
-                for name in project.get_module_names() {
-                    let code = project.get_module(name).unwrap_or_default();
-                    vba_sources.push((name.to_string(), code.clone()));
-                    if let Some(meta) = vba_meta.as_ref().and_then(|p| {
-                        p.modules
-                            .iter()
-                            .find(|m| m.name == name || m.stream == name)
-                    }) {
-                        vba_modules.push(Json::object(vec![
-                            ("name", Json::str(name.to_string())),
-                            ("code", Json::str(code)),
-                            ("stream", Json::str(meta.stream.clone())),
-                            ("kind", Json::str(vba::module_kind_name(meta.kind))),
-                            ("offset", Json::int(meta.offset)),
-                            ("readonly", Json::bool(meta.read_only)),
-                            ("private", Json::bool(meta.private)),
-                        ]));
-                    } else {
-                        vba_modules.push(Json::object(vec![
-                            ("name", Json::str(name.to_string())),
-                            ("code", Json::str(code)),
-                        ]));
-                    }
-            }
-        }
-        Ok(None) => {}
-        Err(e) => warnings.push(format!("VBA project could not be read: {}", e)),
-    }
+    let data = load_workbook(bytes, None, true)?;
+    let mut warnings = data.warnings;
 
     let mut sheets: Vec<Json> = Vec::new();
-    for name in &sheet_names {
-        let (typ, visible) = sheets_meta
-            .iter()
-            .find(|(n, _, _)| n == name)
-            .map(|(_, t, v)| (format!("{:?}", t), format!("{:?}", v)))
-            .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
-
-        let range = match wb.worksheet_range(name) {
-            Ok(r) => r,
-            Err(e) => {
-                warnings.push(format!("Sheet `{}` could not be read: {}", name, e));
+    for sheet in &data.sheets {
+        let content = match sheet.content.as_ref() {
+            Some(content) => content,
+            None => {
                 sheets.push(Json::object(vec![
-                    ("name", Json::str(name.clone())),
-                    ("type", Json::str(typ)),
-                    ("visibility", Json::str(visible)),
+                    ("name", Json::str(sheet.name.clone())),
+                    ("type", Json::str(sheet.kind.clone())),
+                    ("visibility", Json::str(sheet.visibility.clone())),
                     ("range", Json::Null),
                     ("rows", Json::array(Vec::new())),
                     ("formulas", Json::array(Vec::new())),
@@ -772,19 +573,18 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::E
             }
         };
 
-        let mut rows: Vec<Vec<Json>> = Vec::new();
+        let mut rows: Vec<Json> = Vec::new();
         let mut formulas: Vec<Json> = Vec::new();
-        let formula_range = wb.worksheet_formula(name).ok();
-        let range_ref = match union_bounds(&range, formula_range.as_ref()) {
+        let range_ref = match content.bounds {
             Some((s, e)) => {
                 for r in 0..=e.0 {
                     let mut row = Vec::with_capacity(e.1 as usize + 1);
                     for c in 0..=e.1 {
-                        row.push(data_json(range.get_value((r, c))));
+                        row.push(data_json(content.range.get_value((r, c))));
                     }
-                    rows.push(row);
+                    rows.push(Json::array(row));
                 }
-                if let Some(fr) = formula_range {
+                if let Some(fr) = content.formulas.as_ref() {
                     for r in s.0..=e.0 {
                         for c in s.1..=e.1 {
                             if let Some(f) = fr
@@ -792,14 +592,9 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::E
                                 .map(|s| s.trim())
                                 .filter(|s| !s.is_empty())
                             {
-                                let f = if f.starts_with('=') {
-                                    f.to_string()
-                                } else {
-                                    format!("={}", f)
-                                };
                                 formulas.push(Json::object(vec![
                                     ("ref", Json::str(cell_ref(r, c))),
-                                    ("formula", Json::str(f)),
+                                    ("formula", Json::str(formula_text(f))),
                                 ]));
                             }
                         }
@@ -807,39 +602,76 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::E
                 }
                 Some(format!("{}:{}", cell_ref(s.0, s.1), cell_ref(e.0, e.1)))
             }
-            _ => {
-                warnings.push(format!("Sheet `{}` is empty", name));
+            None => {
+                warnings.push(format!("Sheet `{}` is empty", sheet.name));
                 None
             }
         };
 
         sheets.push(Json::object(vec![
-            ("name", Json::str(name.clone())),
-            ("type", Json::str(typ)),
-            ("visibility", Json::str(visible)),
-            ("range", match range_ref {
-                Some(v) => Json::str(v),
-                None => Json::Null,
-            }),
-            ("rows", Json::array(rows.into_iter().map(Json::array).collect())),
+            ("name", Json::str(sheet.name.clone())),
+            ("type", Json::str(sheet.kind.clone())),
+            ("visibility", Json::str(sheet.visibility.clone())),
+            (
+                "range",
+                match range_ref {
+                    Some(v) => Json::str(v),
+                    None => Json::Null,
+                },
+            ),
+            ("rows", Json::array(rows)),
             ("formulas", Json::array(formulas)),
         ]));
     }
 
-    let vba_diagnostics: Vec<Json> = vba_lint::analyze_modules(&vba_sources)
-        .into_iter()
+    let vba_diagnostics: Vec<Json> = data
+        .vba
+        .diagnostics
+        .iter()
         .map(|d| {
             Json::object(vec![
-                ("module", Json::str(d.module)),
+                ("module", Json::str(d.module.clone())),
                 ("line", Json::size(d.line)),
                 ("severity", Json::str(d.severity)),
                 ("code", Json::str(d.code)),
-                ("message", Json::str(d.message)),
+                ("message", Json::str(d.message.clone())),
             ])
         })
         .collect();
-    let controls: Vec<Json> = form_controls.iter().map(form_control_json).collect();
-    let defined_names_json: Vec<Json> = defined_names
+    let vba_references: Vec<Json> = data
+        .vba
+        .references
+        .iter()
+        .map(|(name, description, path)| {
+            Json::object(vec![
+                ("name", Json::str(name.clone())),
+                ("description", Json::str(description.clone())),
+                ("path", Json::str(path.clone())),
+            ])
+        })
+        .collect();
+    let vba_modules: Vec<Json> = data
+        .vba
+        .modules
+        .iter()
+        .map(|m| {
+            let mut fields: Vec<(&str, Json)> = vec![
+                ("name", Json::str(m.name.clone())),
+                ("code", Json::str(m.code.clone())),
+            ];
+            if let Some(meta) = &m.meta {
+                fields.push(("stream", Json::str(meta.stream.clone())));
+                fields.push(("kind", Json::str(vba::module_kind_name(meta.kind))));
+                fields.push(("offset", Json::int(meta.offset)));
+                fields.push(("readonly", Json::bool(meta.read_only)));
+                fields.push(("private", Json::bool(meta.private)));
+            }
+            Json::object(fields)
+        })
+        .collect();
+    let controls: Vec<Json> = data.form_controls.iter().map(form_control_json).collect();
+    let defined_names_json: Vec<Json> = data
+        .defined_names
         .iter()
         .map(|(n, r)| {
             Json::object(vec![
@@ -853,17 +685,17 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::E
         ("format", Json::str("xls2llm-workbook/v1")),
         ("sheets", Json::array(sheets)),
         ("definedNames", Json::array(defined_names_json)),
-        ("hasVba", Json::bool(has_vba)),
+        ("hasVba", Json::bool(data.vba.has_vba)),
         (
             "vba",
             Json::object(vec![
                 (
                     "codePage",
-                    Json::opt_int(vba_meta.as_ref().map(|m| m.code_page)),
+                    Json::opt_int(data.vba.meta.as_ref().map(|m| m.code_page)),
                 ),
                 (
                     "projectName",
-                    Json::opt_str(vba_meta.as_ref().map(|m| m.project_name.as_str())),
+                    Json::opt_str(data.vba.meta.as_ref().map(|m| m.project_name.as_str())),
                 ),
                 ("references", Json::array(vba_references)),
                 ("modules", Json::array(vba_modules)),
