@@ -36,6 +36,19 @@ pub(crate) fn parse_a1(s: &str) -> Option<(u32, u32)> {
     Some((row, col))
 }
 
+/// `"2"` / `"$2"` を 1 始まりの行番号に変換する（`2:2` の全行参照用）。
+pub(crate) fn parse_row(s: &str) -> Option<u32> {
+    let t = s.trim().strip_prefix('$').unwrap_or(s.trim());
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let row: u32 = t.parse().ok()?;
+    if row == 0 || row > 1_048_576 {
+        return None;
+    }
+    Some(row)
+}
+
 /// `"F"` / `"$F"` を 1 始まりの列番号に変換する。
 pub(crate) fn parse_col(s: &str) -> Option<u32> {
     let t = s.trim().trim_start_matches('$');
@@ -79,6 +92,11 @@ mod tests {
         assert_eq!(parse_a1("A"), None);
         assert_eq!(parse_a1("1"), None);
         assert_eq!(parse_a1("A1B"), None);
+        assert_eq!(parse_row("2"), Some(2));
+        assert_eq!(parse_row("$12"), Some(12));
+        assert_eq!(parse_row("0"), None);
+        assert_eq!(parse_row("A1"), None);
+        assert_eq!(parse_row("1048577"), None);
         assert_eq!(parse_col("F"), Some(6));
         assert_eq!(parse_col("$AA"), Some(27));
         assert_eq!(parse_col("A1"), None);
