@@ -83,6 +83,27 @@ pub(crate) struct WorkbookData {
     pub form_controls_error: Option<String>,
 }
 
+/// 密な `Range` を作らずに使用範囲の終端座標を取得できる形式（xlsx / xlsb）なら取得する。
+///
+/// JSON 出力のセル上限を、`worksheet_range` が巨大な矩形を確保する前に判定するために使う。
+fn sheet_end_without_loading<RS: std::io::Read + std::io::Seek>(
+    wb: &mut calamine::Sheets<RS>,
+    name: &str,
+) -> Option<(u32, u32)> {
+    use calamine::Sheets;
+    let dims = match wb {
+        Sheets::Xlsx(x) => x.worksheet_cells_reader(name).ok().map(|r| r.dimensions()),
+        Sheets::Xlsb(x) => x.worksheet_cells_reader(name).ok().map(|r| r.dimensions()),
+        _ => None,
+    }?;
+    let end = dims.end;
+    if end == (0, 0) {
+        None
+    } else {
+        Some(end)
+    }
+}
+
 /// ブックを読み、`selected` があればそのシートだけを `sheets` に入れる。
 ///
 /// `include_vba` が false のときは VBA プロジェクトの中身を読まない
@@ -187,6 +208,19 @@ pub(crate) fn load_workbook(
             .find(|(n, _, _)| n == &name)
             .map(|(_, t, v)| (format!("{:?}", t), format!("{:?}", v)))
             .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
+        // 密な Range を確保する前に、分かる形式（xlsx / xlsb）では上限を判定する。
+        if let Some(limit) = max_cells {
+            if let Some(end) = sheet_end_without_loading(&mut wb, &name) {
+                let cells = (end.0 as u64 + 1).saturating_mul(end.1 as u64 + 1);
+                let total = expanded_cells.saturating_add(cells);
+                if total > limit {
+                    return Err(Error::TooLarge(format!(
+                        "sheet `{}` expands to {} cells (limit {})",
+                        name, total, limit
+                    )));
+                }
+            }
+        }
         let range = match wb.worksheet_range(&name) {
             Ok(range) => range,
             Err(e) => {

@@ -156,44 +156,82 @@ struct Entry {
     compressed: u64,
     uncompressed: u64,
     local_offset: u64,
+    disk_start: u32,
 }
 
-fn zip64_extra(extra: &[u8], entry: &mut Entry, need: &mut [bool; 3]) -> Result<(), String> {
+fn read_extra_u64(body: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let v = u64_at(body, *pos).ok_or_else(|| "zip: truncated ZIP64 extra".to_string())?;
+    *pos += 8;
+    Ok(v)
+}
+
+fn read_extra_u32(body: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let v = u32_at(body, *pos).ok_or_else(|| "zip: truncated ZIP64 extra".to_string())?;
+    *pos += 4;
+    Ok(v)
+}
+
+/// ZIP64 エクストラフィールドの本体を探す。
+fn zip64_extra_body(extra: &[u8]) -> Option<&[u8]> {
     let mut at = 0usize;
     while at + 4 <= extra.len() {
         let id = u16_at(extra, at).unwrap_or(0);
         let size = u16_at(extra, at + 2).unwrap_or(0) as usize;
-        let body = extra
-            .get(at + 4..at + 4 + size)
-            .ok_or_else(|| "zip: truncated extra field".to_string())?;
+        let body = extra.get(at + 4..at + 4 + size)?;
         if id == ZIP64_EXTRA_ID {
-            let mut pos = 0usize;
-            let mut take = |need: bool| -> Result<Option<u64>, String> {
-                if !need {
-                    return Ok(None);
-                }
-                let v =
-                    u64_at(body, pos).ok_or_else(|| "zip: truncated ZIP64 extra".to_string())?;
-                pos += 8;
-                Ok(Some(v))
-            };
-            if let Some(v) = take(need[0])? {
-                entry.uncompressed = v;
-            }
-            if let Some(v) = take(need[1])? {
-                entry.compressed = v;
-            }
-            if let Some(v) = take(need[2])? {
-                entry.local_offset = v;
-            }
-            return Ok(());
+            return Some(body);
         }
         at += 4 + size;
     }
-    if need.iter().any(|&n| n) {
-        return Err("zip: ZIP64 extra field not found".to_string());
+    None
+}
+
+fn zip64_extra(extra: &[u8], entry: &mut Entry, need: &mut [bool; 4]) -> Result<(), String> {
+    let Some(body) = zip64_extra_body(extra) else {
+        if need.iter().any(|&n| n) {
+            return Err("zip: ZIP64 extra field not found".to_string());
+        }
+        return Ok(());
+    };
+    let mut pos = 0usize;
+    if need[0] {
+        entry.uncompressed = read_extra_u64(body, &mut pos)?;
+    }
+    if need[1] {
+        entry.compressed = read_extra_u64(body, &mut pos)?;
+    }
+    if need[2] {
+        entry.local_offset = read_extra_u64(body, &mut pos)?;
+    }
+    if need[3] {
+        entry.disk_start = read_extra_u32(body, &mut pos)?;
     }
     Ok(())
+}
+
+/// ローカルヘッダの ZIP64 サイズ（0xFFFFFFFF のフィールドだけ解決する）。
+fn local_zip64_sizes(
+    extra: &[u8],
+    need_uncompressed: bool,
+    need_compressed: bool,
+) -> Result<(Option<u64>, Option<u64>), String> {
+    if !need_uncompressed && !need_compressed {
+        return Ok((None, None));
+    }
+    let body =
+        zip64_extra_body(extra).ok_or_else(|| "zip: ZIP64 extra field not found".to_string())?;
+    let mut pos = 0usize;
+    let uncompressed = if need_uncompressed {
+        Some(read_extra_u64(body, &mut pos)?)
+    } else {
+        None
+    };
+    let compressed = if need_compressed {
+        Some(read_extra_u64(body, &mut pos)?)
+    } else {
+        None
+    };
+    Ok((uncompressed, compressed))
 }
 
 /// アーカイブから `name` のエントリを取り出す。無ければ `Ok(None)`。
@@ -208,16 +246,14 @@ pub fn read_entry(data: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
         .get(cd_start..cd_end)
         .ok_or_else(|| "zip: central directory is out of bounds".to_string())?;
     let mut at = 0usize;
+    // 目的のエントリが見つかっても最後まで走査し、残りのレコードと件数も検証する。
+    let mut target: Option<(Entry, u16, usize, usize)> = None;
     for _ in 0..dir.entries {
         if at.checked_add(46).map(|end| end > cd.len()).unwrap_or(true) {
             return Err("zip: truncated central directory entry".to_string());
         }
         if u32_at(cd, at) != Some(CENTRAL_SIG) {
             return Err("zip: bad central directory entry".to_string());
-        }
-        // エントリの開始ディスクは 0 のみ（単一ディスク）。
-        if u16_at(cd, at + 34) != Some(0) {
-            return Err("zip: multi-disk archives are not supported".to_string());
         }
         let flags = u16_at(cd, at + 8).unwrap_or(0);
         let method = u16_at(cd, at + 10).unwrap_or(0);
@@ -228,6 +264,7 @@ pub fn read_entry(data: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
             compressed: u32_at(cd, at + 20).unwrap_or(0) as u64,
             uncompressed: u32_at(cd, at + 24).unwrap_or(0) as u64,
             local_offset: u32_at(cd, at + 42).unwrap_or(0) as u64,
+            disk_start: u16_at(cd, at + 34).unwrap_or(0) as u32,
         };
         let name_len = u16_at(cd, at + 28).unwrap_or(0) as usize;
         let extra_len = u16_at(cd, at + 30).unwrap_or(0) as usize;
@@ -239,13 +276,19 @@ pub fn read_entry(data: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
         let extra = cd
             .get(name_at + name_len..name_at + name_len + extra_len)
             .ok_or_else(|| "zip: truncated central directory entry".to_string())?;
+        // ZIP64 のセンチネル（サイズ・オフセット・開始ディスク）を extra から解決する。
         let mut need = [
             entry.uncompressed == 0xFFFF_FFFF,
             entry.compressed == 0xFFFF_FFFF,
             entry.local_offset == 0xFFFF_FFFF,
+            entry.disk_start == 0xFFFF,
         ];
         if need.iter().any(|&n| n) {
             zip64_extra(extra, &mut entry, &mut need)?;
+        }
+        // エントリの開始ディスクは 0 のみ（単一ディスク）。
+        if entry.disk_start != 0 {
+            return Err("zip: multi-disk archives are not supported".to_string());
         }
         let next = name_at
             .checked_add(name_len)
@@ -257,15 +300,21 @@ pub fn read_entry(data: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
             return Err("zip: truncated central directory entry".to_string());
         }
 
-        if entry_name == name.as_bytes() {
+        if target.is_none() && entry_name == name.as_bytes() {
             if flags & 0x1 != 0 {
                 return Err("zip: encrypted entries are not supported".to_string());
             }
-            return read_local(data, &entry, entry_name, flags, cd_start).map(Some);
+            target = Some((entry, flags, name_at, name_len));
         }
         at = next;
     }
-    Ok(None)
+    match target {
+        Some((entry, flags, name_at, name_len)) => {
+            let entry_name = &cd[name_at..name_at + name_len];
+            read_local(data, &entry, entry_name, flags, cd_start).map(Some)
+        }
+        None => Ok(None),
+    }
 }
 
 fn read_local(
@@ -289,19 +338,6 @@ fn read_local(
     {
         return Err("zip: local header disagrees with central directory".to_string());
     }
-    // データ記述子を使わない場合は、ローカルの CRC・サイズが中央と一致すること。
-    if local_flags & 0x8 == 0 {
-        let local_crc = u32_at(data, at + 14).unwrap_or(0);
-        let local_compressed = u32_at(data, at + 18).unwrap_or(0) as u64;
-        let local_uncompressed = u32_at(data, at + 22).unwrap_or(0) as u64;
-        let size_matches = |local: u64, central: u64| local == 0xFFFF_FFFF || local == central;
-        if local_crc != entry.crc
-            || !size_matches(local_compressed, entry.compressed)
-            || !size_matches(local_uncompressed, entry.uncompressed)
-        {
-            return Err("zip: local header disagrees with central directory".to_string());
-        }
-    }
     let name_len =
         u16_at(data, at + 26).ok_or_else(|| "zip: truncated local header".to_string())? as usize;
     let extra_len =
@@ -314,6 +350,33 @@ fn read_local(
         .ok_or_else(|| "zip: truncated local header".to_string())?;
     if local_name != expected_name {
         return Err("zip: local header name disagrees with central directory".to_string());
+    }
+    let local_extra = data
+        .get(name_at + name_len..name_at + name_len + extra_len)
+        .ok_or_else(|| "zip: truncated local header".to_string())?;
+    // データ記述子を使わない場合は、ローカルの CRC・サイズが中央と一致すること。
+    if local_flags & 0x8 == 0 {
+        let local_crc = u32_at(data, at + 14).unwrap_or(0);
+        let local_compressed_raw = u32_at(data, at + 18).unwrap_or(0) as u64;
+        let local_uncompressed_raw = u32_at(data, at + 22).unwrap_or(0) as u64;
+        // 0xFFFFFFFF のセンチネルはローカルの ZIP64 extra から実値を解決して照合する。
+        let (local_uncompressed, local_compressed) = {
+            let (u, c) = local_zip64_sizes(
+                local_extra,
+                local_uncompressed_raw == 0xFFFF_FFFF,
+                local_compressed_raw == 0xFFFF_FFFF,
+            )?;
+            (
+                u.unwrap_or(local_uncompressed_raw),
+                c.unwrap_or(local_compressed_raw),
+            )
+        };
+        if local_crc != entry.crc
+            || local_compressed != entry.compressed
+            || local_uncompressed != entry.uncompressed
+        {
+            return Err("zip: local header disagrees with central directory".to_string());
+        }
     }
     let start = name_at
         .checked_add(name_len)
@@ -383,6 +446,43 @@ mod tests {
         0x00, 0x02, 0x00, 0x7d, 0x00, 0x00, 0x00, 0x79, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
 
+    const SAMPLE_ZIP_DD: &[u8] = &[
+        0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00,
+        0x78, 0x6c, 0x2f, 0x76, 0x62, 0x61, 0x50, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74, 0x2e, 0x62,
+        0x69, 0x6e, 0x64, 0x61, 0x74, 0x61, 0x2d, 0x64, 0x65, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74,
+        0x6f, 0x72, 0x2d, 0x65, 0x6e, 0x74, 0x72, 0x79, 0x50, 0x4b, 0x07, 0x08, 0xae, 0x94, 0x88,
+        0xfa, 0x15, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x50, 0x4b, 0x01, 0x02, 0x14, 0x03,
+        0x14, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x00, 0xae, 0x94, 0x88, 0xfa, 0x15,
+        0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x6c, 0x2f, 0x76, 0x62,
+        0x61, 0x50, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74, 0x2e, 0x62, 0x69, 0x6e, 0x50, 0x4b, 0x05,
+        0x06, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x54, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+
+    const SAMPLE_ZIP64: &[u8] = &[
+        0x50, 0x4b, 0x03, 0x04, 0x2d, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x21, 0x00, 0x6d,
+        0x36, 0x5f, 0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x11, 0x00, 0x14, 0x00,
+        0x78, 0x6c, 0x2f, 0x76, 0x62, 0x61, 0x50, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74, 0x2e, 0x62,
+        0x69, 0x6e, 0x01, 0x00, 0x10, 0x00, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xab, 0xca, 0x2c, 0x30, 0x33, 0xd1, 0x4d, 0xcd,
+        0x2b, 0x29, 0xaa, 0xd4, 0x2d, 0x48, 0xac, 0xcc, 0xc9, 0x4f, 0x4c, 0xa9, 0x22, 0x4a, 0x08,
+        0x00, 0x50, 0x4b, 0x01, 0x02, 0x2d, 0x03, 0x2d, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+        0x21, 0x00, 0x6d, 0x36, 0x5f, 0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x11,
+        0x00, 0x20, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x78, 0x6c, 0x2f, 0x76, 0x62, 0x61, 0x50, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74,
+        0x2e, 0x62, 0x69, 0x6e, 0x01, 0x00, 0x1c, 0x00, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x4b, 0x06, 0x06, 0x2c, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x2d, 0x00, 0x2d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x5f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x50, 0x4b, 0x06, 0x07, 0x00, 0x00, 0x00, 0x00, 0xba, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00,
+    ];
+
     #[test]
     fn reads_deflated_entry() {
         let got = read_entry(SAMPLE_ZIP, "xl/vbaProject.bin")
@@ -414,6 +514,61 @@ mod tests {
 
     fn eocd_offset(zip: &[u8]) -> usize {
         zip.len() - 22
+    }
+
+    #[test]
+    fn reads_data_descriptor_entry() {
+        let got = read_entry(SAMPLE_ZIP_DD, "xl/vbaProject.bin")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"data-descriptor-entry");
+    }
+
+    #[test]
+    fn reads_zip64_entry() {
+        let got = read_entry(SAMPLE_ZIP64, "xl/vbaProject.bin")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"zip64-entry-payload".repeat(3));
+    }
+
+    #[test]
+    fn rejects_entry_count_mismatch() {
+        let mut zip = SAMPLE_ZIP.to_vec();
+        let eocd = eocd_offset(&zip);
+        zip[eocd + 10] = 3; // 総件数だけ 3 に書き換える（ディスク内件数は 2）
+        assert!(read_entry(&zip, "xl/vbaProject.bin").is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_central_directory_after_target() {
+        let mut zip = SAMPLE_ZIP.to_vec();
+        let eocd = eocd_offset(&zip);
+        // cd_size を 1 レコード分（46 + 17）に縮め、2 レコード目を読めなくする。
+        zip[eocd + 12..eocd + 16].copy_from_slice(&63u32.to_le_bytes());
+        let err = read_entry(&zip, "xl/vbaProject.bin").unwrap_err();
+        assert!(err.contains("truncated"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn rejects_data_overlapping_central_directory() {
+        let mut zip = SAMPLE_ZIP.to_vec();
+        let eocd = eocd_offset(&zip);
+        let cd_start = u32::from_le_bytes([
+            zip[eocd + 16],
+            zip[eocd + 17],
+            zip[eocd + 18],
+            zip[eocd + 19],
+        ]) as usize;
+        // 1 レコード目のローカルヘッダ位置を中央ディレクトリ直前へずらす。
+        let cd = cd_start;
+        zip[cd + 42..cd + 46].copy_from_slice(&((cd_start - 8) as u32).to_le_bytes());
+        let err = read_entry(&zip, "xl/vbaProject.bin").unwrap_err();
+        assert!(
+            err.contains("overlap") || err.contains("local header"),
+            "unexpected error: {}",
+            err
+        );
     }
 
     #[test]

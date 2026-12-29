@@ -6,9 +6,11 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
 /// 数式の入れ子（パーサ・評価）の上限。
-const MAX_FORMULA_DEPTH: usize = 128;
+const MAX_FORMULA_DEPTH: usize = 256;
 /// 1 つの数式のトークン数の上限（AST の大きさと破棄時の深さを抑える）。
 const MAX_FORMULA_TOKENS: usize = 4096;
+/// 1 つの数式の文字数の上限。
+const MAX_FORMULA_CHARS: usize = 32_768;
 /// 1 つの範囲で展開するセル数の上限。
 const MAX_RANGE_CELLS: u64 = 1_000_000;
 /// 1 回の評価全体で展開するセル数の上限（複数範囲の合計）。
@@ -54,7 +56,13 @@ impl Value {
     }
     fn to_number(&self) -> Result<f64, String> {
         match self.scalar() {
-            Value::Number(n) => Ok(*n),
+            Value::Number(n) => {
+                if n.is_finite() {
+                    Ok(*n)
+                } else {
+                    Err("#NUM!".to_string())
+                }
+            }
             Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
             Value::Empty => Ok(0.0),
             Value::Text(s) => {
@@ -182,10 +190,16 @@ fn is_word_char(c: char) -> bool {
 }
 
 fn lex(s: &str) -> Result<Vec<Tok>, String> {
+    if s.len() > MAX_FORMULA_CHARS {
+        return Err(LIMIT_ERROR.to_string());
+    }
     let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < chars.len() {
+        if out.len() > MAX_FORMULA_TOKENS {
+            return Err(LIMIT_ERROR.to_string());
+        }
         let c = chars[i];
         if c.is_whitespace() {
             i += 1;
@@ -332,7 +346,7 @@ impl Parser {
     }
     fn parse(&mut self) -> Result<Node, String> {
         if self.toks.len() > MAX_FORMULA_TOKENS {
-            return Err("formula is too complex".to_string());
+            return Err(LIMIT_ERROR.to_string());
         }
         let n = self.parse_cmp()?;
         if !matches!(self.current(), Tok::End) {
@@ -342,7 +356,7 @@ impl Parser {
     }
     fn parse_cmp(&mut self) -> Result<Node, String> {
         if self.depth >= MAX_FORMULA_DEPTH {
-            return Err("formula is too deeply nested".to_string());
+            return Err(LIMIT_ERROR.to_string());
         }
         self.depth += 1;
         let result = self.parse_cmp_inner();
@@ -433,7 +447,11 @@ impl Parser {
         match self.current().clone() {
             Tok::Num(n) => {
                 self.advance();
-                Ok(Node::Lit(Value::Number(n)))
+                if n.is_finite() {
+                    Ok(Node::Lit(Value::Number(n)))
+                } else {
+                    Ok(Node::Lit(Value::err("#NUM!")))
+                }
             }
             Tok::Str(s) => {
                 self.advance();
@@ -820,6 +838,11 @@ impl FormulaBook {
         self.eval_node(&node, &sheet_name)
     }
 
+    /// 展開するセル数を累計予算に加える（上限超過は評価制限エラー）。
+    fn charge_cells(&mut self, cells: u64) -> Result<(), String> {
+        charge(&mut self.expanded_cells, cells)
+    }
+
     fn normalize_sheet(&self, sheet: &str) -> String {
         self.sheets
             .keys()
@@ -875,6 +898,7 @@ impl FormulaBook {
                         let parsed = lex(&text).and_then(|toks| Parser::new(toks).parse());
                         match parsed {
                             Ok(ast) => self.eval_node(&ast, sheet),
+                            Err(e) if e == LIMIT_ERROR => Err(e),
                             Err(_) => Ok(Value::err("#NAME?")),
                         }
                     }
@@ -885,10 +909,7 @@ impl FormulaBook {
             }
             Node::Array(rows) => {
                 let cells: u64 = rows.iter().map(|r| r.len() as u64).sum();
-                self.expanded_cells = self.expanded_cells.saturating_add(cells);
-                if self.expanded_cells > MAX_EVAL_CELLS {
-                    return Err(LIMIT_ERROR.to_string());
-                }
+                self.charge_cells(cells)?;
                 let mut out = Vec::new();
                 for row in rows {
                     let mut values = Vec::new();
@@ -920,7 +941,9 @@ impl FormulaBook {
                 if v.is_error() {
                     return Ok(v);
                 }
-                if matches!(v, Value::Range(_)) {
+                if let Value::Range(rows) = &v {
+                    let cells: u64 = rows.iter().map(|r| r.len() as u64).sum();
+                    self.charge_cells(cells)?;
                     return Ok(unary_elementwise(*op, &v));
                 }
                 unary_scalar(*op, &v)
@@ -935,15 +958,10 @@ impl FormulaBook {
                     return Ok(b);
                 }
                 if matches!(a, Value::Range(_)) || matches!(b, Value::Range(_)) {
-                    let result = binary_elementwise(op, &a, &b)?;
-                    if let Value::Range(rows) = &result {
-                        let cells: u64 = rows.iter().map(|r| r.len() as u64).sum();
-                        self.expanded_cells = self.expanded_cells.saturating_add(cells);
-                        if self.expanded_cells > MAX_EVAL_CELLS {
-                            return Err(LIMIT_ERROR.to_string());
-                        }
-                    }
-                    return Ok(result);
+                    // 結果のセル数を確保前に予算へ計上する。
+                    let cells = elementwise_cells(&a, &b)?;
+                    self.charge_cells(cells)?;
+                    return binary_elementwise(op, &a, &b);
                 }
                 binary_scalar(op, &a, &b)
             }
@@ -978,13 +996,17 @@ impl FormulaBook {
                     lex(f.trim().trim_start_matches('=')).and_then(|t| Parser::new(t).parse());
                 let res = match parsed {
                     Ok(ast) => self.eval_node(&ast, sheet),
+                    // 評価制限（トークン数・深さ・予算）は参照先からも伝播させる。
+                    Err(e) if e == LIMIT_ERROR => Err(e),
                     Err(_) => Ok(Value::err("#NAME?")),
                 };
                 self.anchor = saved_anchor;
                 self.evaluating.remove(&key);
-                // 評価制限（深さ・予算超過）は結果をキャッシュせずに呼び出し元へ返す。
+                // 評価制限は結果をキャッシュせずに呼び出し元へ返す。
                 return match res {
                     Ok(value) => {
+                        // セルの値は常にスカラー（範囲なら左上）。入れ子の Range を作らない。
+                        let value = value.scalar().clone();
                         self.cache.insert(key, value.clone());
                         Ok(value)
                     }
@@ -1033,10 +1055,7 @@ impl FormulaBook {
             return Err(LIMIT_ERROR.to_string());
         }
         // 複数の範囲を同時に評価しても膨らまないよう、評価全体で累計する。
-        self.expanded_cells = self.expanded_cells.saturating_add(cells);
-        if self.expanded_cells > MAX_EVAL_CELLS {
-            return Err(LIMIT_ERROR.to_string());
-        }
+        self.charge_cells(cells)?;
         let mut rows = Vec::new();
         for r in r1..=r2 {
             let mut row = Vec::new();
@@ -1157,22 +1176,43 @@ impl FormulaBook {
                 if !rows.iter().any(|r| r.iter().any(|c| c.is_error())) {
                     return Ok(v);
                 }
+                let cells: u64 = rows.iter().map(|r| r.len() as u64).sum();
+                self.charge_cells(cells)?;
                 let fallback = self.eval_node(&args[1], sheet)?;
-                let fallback = fallback.scalar().clone();
-                let mapped = rows
-                    .iter()
-                    .map(|r| {
-                        r.iter()
-                            .map(|c| {
-                                if c.is_error() {
-                                    fallback.clone()
-                                } else {
-                                    c.clone()
-                                }
+                let mapped: Vec<Vec<Value>> = match &fallback {
+                    // 同形の配列なら位置ごとの値で置き換える。
+                    Value::Range(fb)
+                        if fb.len() == rows.len()
+                            && fb.iter().zip(rows).all(|(x, y)| x.len() == y.len()) =>
+                    {
+                        rows.iter()
+                            .zip(fb)
+                            .map(|(r, f)| {
+                                r.iter()
+                                    .zip(f)
+                                    .map(|(c, fv)| {
+                                        if c.is_error() {
+                                            fv.scalar().clone()
+                                        } else {
+                                            c.clone()
+                                        }
+                                    })
+                                    .collect()
                             })
                             .collect()
-                    })
-                    .collect();
+                    }
+                    Value::Range(_) => return Ok(Value::err("#N/A")),
+                    other => {
+                        let fb = other.scalar().clone();
+                        rows.iter()
+                            .map(|r| {
+                                r.iter()
+                                    .map(|c| if c.is_error() { fb.clone() } else { c.clone() })
+                                    .collect()
+                            })
+                            .collect()
+                    }
+                };
                 return Ok(Value::Range(mapped));
             }
             if v.scalar_error().is_some() {
@@ -1195,7 +1235,7 @@ impl FormulaBook {
         // 引数のエラーで短絡しない。
         let inspects_errors = matches!(
             fn_name.as_str(),
-            "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" | "INDEX"
+            "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" | "INDEX" | "MATCH" | "VLOOKUP"
         );
         if !range_error_tolerant && !inspects_errors {
             if let Some(code) = vals.iter().find_map(|v| v.scalar_error()) {
@@ -1208,12 +1248,18 @@ impl FormulaBook {
             .map(|a| matches!(a, Node::Ref(_) | Node::Name(_)))
             .collect();
         let flat = flatten_args_with(&vals, &from_ref);
-        call_function(&fn_name, &vals, &flat)
+        self.charge_cells(flat.len() as u64)?;
+        call_function(&fn_name, &vals, &flat, &mut self.expanded_cells)
     }
 }
 
 /// 関数名から実装を振り分ける（`IF` / `IFERROR` は `eval_call` 側で先に処理する）。
-fn call_function(name: &str, vals: &[Value], flat: &[ArgValue]) -> Result<Value, String> {
+fn call_function(
+    name: &str,
+    vals: &[Value],
+    flat: &[ArgValue],
+    expanded: &mut u64,
+) -> Result<Value, String> {
     match name {
         "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" => aggregate(name, flat),
         "AND" | "OR" | "NOT" => logic(name, vals, flat),
@@ -1223,15 +1269,37 @@ fn call_function(name: &str, vals: &[Value], flat: &[ArgValue]) -> Result<Value,
         "LEN" | "TRIM" | "UPPER" | "LOWER" | "VALUE" | "LEFT" | "RIGHT" | "MID" | "CONCATENATE"
         | "SUBSTITUTE" | "REPLACE" => text(name, vals),
         "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" => info(name, vals),
-        "ROWS" | "COLUMNS" | "INDEX" | "MATCH" | "VLOOKUP" => lookup(name, vals),
+        "ROWS" | "COLUMNS" | "INDEX" | "MATCH" | "VLOOKUP" => lookup(name, vals, expanded),
         "DATE" | "YEAR" | "MONTH" | "DAY" => date(name, vals),
         "TRUE" | "FALSE" | "NA" | "PI" => constant(name),
         _ => Ok(Value::err("#UNIMPLEMENT!")),
     }
 }
 
+/// 展開するセル数を予算に加える（上限超過は評価制限エラー）。
+fn charge(expanded: &mut u64, cells: u64) -> Result<(), String> {
+    *expanded = expanded.saturating_add(cells);
+    if *expanded > MAX_EVAL_CELLS {
+        Err(LIMIT_ERROR.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// 非有限の数値は `#NUM!` にする。
+fn finite_number(x: f64) -> Result<Value, String> {
+    if x.is_finite() {
+        Ok(Value::Number(x))
+    } else {
+        Ok(Value::err("#NUM!"))
+    }
+}
+
 fn first_arg(vals: &[Value]) -> Value {
-    vals.first().cloned().unwrap_or(Value::Empty)
+    // 範囲をそのまま複製せず、スカラー（左上）だけを取り出す。
+    vals.first()
+        .map(|v| v.scalar().clone())
+        .unwrap_or(Value::Empty)
 }
 
 /// `SUM` / `AVERAGE` / `MIN` / `MAX` / `COUNT` / `COUNTA`
@@ -1288,6 +1356,9 @@ fn aggregate(name: &str, flat: &[ArgValue]) -> Result<Value, String> {
     if matches!(name, "SUM" | "AVERAGE") && !sum.is_finite() {
         return Ok(Value::err("#NUM!"));
     }
+    if matches!(name, "MIN" | "MAX") && nums.iter().any(|n| !n.is_finite()) {
+        return Ok(Value::err("#NUM!"));
+    }
     Ok(match name {
         "SUM" => Value::Number(sum),
         "AVERAGE" => {
@@ -1342,14 +1413,14 @@ fn logic(name: &str, vals: &[Value], flat: &[ArgValue]) -> Result<Value, String>
 /// `ABS` / `INT` / `SQRT` / `MOD` / `POWER` / `ROUND` / `ROUNDUP` / `ROUNDDOWN`
 fn numeric(name: &str, vals: &[Value]) -> Result<Value, String> {
     match name {
-        "ABS" => Ok(Value::Number(first_arg(vals).to_number()?.abs())),
-        "INT" => Ok(Value::Number(first_arg(vals).to_number()?.floor())),
+        "ABS" => finite_number(first_arg(vals).to_number()?.abs()),
+        "INT" => finite_number(first_arg(vals).to_number()?.floor()),
         "SQRT" => {
             let x = first_arg(vals).to_number()?;
             if x < 0.0 {
                 Ok(Value::err("#NUM!"))
             } else {
-                Ok(Value::Number(x.sqrt()))
+                finite_number(x.sqrt())
             }
         }
         "MOD" | "POWER" => {
@@ -1544,7 +1615,7 @@ fn info(name: &str, vals: &[Value]) -> Result<Value, String> {
 }
 
 /// `ROWS` / `COLUMNS` / `INDEX` / `MATCH` / `VLOOKUP`
-fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
+fn lookup(name: &str, vals: &[Value], expanded: &mut u64) -> Result<Value, String> {
     match name {
         "ROWS" => {
             let n = match vals.first() {
@@ -1579,12 +1650,17 @@ fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
             let row = row_f as usize;
             let col = col_f as usize;
             match &vals[0] {
+                // 第 1 引数自体がエラーならそのエラーを返す。
+                Value::Error(e) => Ok(Value::err(e)),
                 Value::Range(rows) => {
                     // 行 0 は列全体、列 0 は行全体を返す（Excel と同じ）。
                     if row == 0 && col == 0 {
+                        let cells: u64 = rows.iter().map(|r| r.len() as u64).sum();
+                        charge(expanded, cells)?;
                         return Ok(Value::Range(rows.clone()));
                     }
                     if row == 0 {
+                        charge(expanded, rows.len() as u64)?;
                         let mut out = Vec::new();
                         for r in rows {
                             match r.get(col - 1) {
@@ -1596,7 +1672,10 @@ fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
                     }
                     if col == 0 {
                         return match rows.get(row - 1) {
-                            Some(r) => Ok(Value::Range(vec![r.clone()])),
+                            Some(r) => {
+                                charge(expanded, r.len() as u64)?;
+                                Ok(Value::Range(vec![r.clone()]))
+                            }
                             None => Ok(Value::err("#REF!")),
                         };
                     }
@@ -1606,12 +1685,16 @@ fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
                     };
                     // Excel の INDEX は参照を返すので、集計で出自を保てるよう
                     // 1 セルでも 1x1 の範囲として返す。
+                    charge(expanded, 1)?;
                     Ok(match r.get(col - 1) {
                         Some(v) => Value::Range(vec![vec![v.clone()]]),
                         None => Value::err("#REF!"),
                     })
                 }
-                v if row == 1 && col == 1 => Ok(v.clone()),
+                v if row == 1 && col == 1 => {
+                    charge(expanded, 1)?;
+                    Ok(Value::Range(vec![vec![v.clone()]]))
+                }
                 _ => Ok(Value::err("#REF!")),
             }
         }
@@ -1620,8 +1703,13 @@ fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
                 return Ok(Value::err("#VALUE!"));
             }
             let lookup = vals[0].to_scalar();
+            // 検索値そのものがエラーなら伝播する。
+            if let Value::Error(e) = &lookup {
+                return Ok(Value::err(e));
+            }
             let list = match &vals[1] {
                 Value::Range(_) => flatten_values(std::slice::from_ref(&vals[1])),
+                Value::Error(e) => return Ok(Value::err(e)),
                 _ => vec![vals[1].clone()],
             };
             let match_type = if vals.len() >= 3 {
@@ -1634,6 +1722,10 @@ fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
                 match_type == 0.0 && matches!(&lookup, Value::Text(t) if has_wildcard(t));
             let mut found: Option<usize> = None;
             for (idx, v) in list.iter().enumerate() {
+                // 範囲内のエラーセルは一致候補にしない（近似一致でも採用しない）。
+                if v.scalar().is_error() {
+                    continue;
+                }
                 if lookup_matches(&lookup, v, wildcard) {
                     found = Some(idx + 1);
                     break;
@@ -1654,8 +1746,12 @@ fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
                 return Ok(Value::err("#VALUE!"));
             }
             let lookup = vals[0].to_scalar();
+            if let Value::Error(e) = &lookup {
+                return Ok(Value::err(e));
+            }
             let table = match &vals[1] {
                 Value::Range(rows) => rows,
+                Value::Error(e) => return Ok(Value::err(e)),
                 _ => return Ok(Value::err("#VALUE!")),
             };
             let col_index = vals[2].to_number()? as usize;
@@ -1667,7 +1763,8 @@ fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
             let wildcard = !approx && matches!(&lookup, Value::Text(t) if has_wildcard(t));
             let mut found: Option<Value> = None;
             for row in table {
-                if row.is_empty() {
+                // 候補列のエラーセルは一致・近似一致の対象にしない。
+                if row.is_empty() || row[0].is_error() {
                     continue;
                 }
                 if lookup_matches(&lookup, &row[0], wildcard) {
@@ -1708,6 +1805,10 @@ fn date(name: &str, vals: &[Value]) -> Result<Value, String> {
             let d = d_f.trunc() as i64;
             // Excel は 0〜1899 の年を 1900 加算する。
             let y = if (0..1900).contains(&y) { y + 1900 } else { y };
+            // 月補正の前に元の年の有効範囲を判定する（DATE(10000,0,1) などを拒否）。
+            if !(0..=9999).contains(&y) {
+                return Ok(Value::err("#NUM!"));
+            }
             let (y, m) = {
                 let mut y = y;
                 let mut m = m;
@@ -1950,6 +2051,33 @@ fn binary_scalar(op: &str, a: &Value, b: &Value) -> Result<Value, String> {
         return Ok(Value::err("#NUM!"));
     }
     Ok(Value::Number(r))
+}
+
+/// 要素ごとの二項演算の結果セル数（形状が合わない場合は 0）。
+fn elementwise_cells(a: &Value, b: &Value) -> Result<u64, String> {
+    let shape = |v: &Value| match v {
+        Value::Range(rows) => (rows.len(), rows.first().map(|r| r.len()).unwrap_or(0)),
+        _ => (1, 1),
+    };
+    let (rows_a, cols_a) = shape(a);
+    let (rows_b, cols_b) = shape(b);
+    let (rows, cols) = if matches!(a, Value::Range(_)) && matches!(b, Value::Range(_)) {
+        let rows_ok = rows_a == rows_b || rows_a == 1 || rows_b == 1;
+        let cols_ok = cols_a == cols_b || cols_a == 1 || cols_b == 1;
+        if !rows_ok || !cols_ok || rows_a == 0 || cols_a == 0 || rows_b == 0 || cols_b == 0 {
+            return Ok(0);
+        }
+        (rows_a.max(rows_b), cols_a.max(cols_b))
+    } else if matches!(a, Value::Range(_)) {
+        (rows_a, cols_a)
+    } else {
+        (rows_b, cols_b)
+    };
+    let cells = (rows as u64).saturating_mul(cols as u64);
+    if cells > MAX_RANGE_CELLS {
+        return Err(LIMIT_ERROR.to_string());
+    }
+    Ok(cells)
 }
 
 /// 配列（セル範囲）を含む二項演算。要素ごとに計算し、1×1 の範囲はスカラーとして扱う。
@@ -2377,6 +2505,84 @@ mod tests {
             book.eval_node(&row_ast, "data").unwrap().to_display(),
             "Hello"
         );
+    }
+
+    #[test]
+    fn limits_and_error_propagation_through_references() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        // 上限未満の長い二項連鎖は評価できる（深さの上限は 256）
+        let chain = format!("={}", vec!["1"; 200].join("+"));
+        assert_eq!(eval_formula(&bytes, Some("Data"), &chain).unwrap(), "200");
+        // 複数範囲の合算で累積予算を超えると評価制限エラー（IFERROR でも COUNT でも捕捉されない）
+        for expr in [
+            "=SUM(A1:XFD1000,A1:XFD1000)",
+            "=COUNT(A1:XFD1000,A1:XFD1000)",
+            "=IFERROR(SUM(A1:XFD1000,A1:XFD1000),0)",
+        ] {
+            let err = eval_formula(&bytes, Some("Data"), expr).unwrap_err();
+            assert!(
+                err.to_string().contains("limit"),
+                "unexpected error for {}: {}",
+                expr,
+                err
+            );
+        }
+        // 同じ FormulaBook で制限エラーの後も通常の評価ができる
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        assert!(book
+            .eval(Some("Data"), "=SUM(A1:XFD1000,A1:XFD1000)")
+            .is_err());
+        assert_eq!(book.eval(Some("Data"), "=1+1").unwrap().to_display(), "2");
+        // 数式セルが範囲を返しても、キャッシュにはスカラー（左上）だけを保存する
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        {
+            let model = book.sheets.get_mut("data").unwrap();
+            model.formulas.insert((3, 0), "A1:A2".to_string()); // A4 = A1:A2
+            model.cells.remove(&(3, 0));
+        }
+        assert_eq!(book.eval(Some("Data"), "=A4+1").unwrap().to_display(), "2");
+        assert!(matches!(
+            book.cache.get(&("data".to_string(), 3, 0)),
+            Some(v) if !matches!(v, Value::Range(_))
+        ));
+    }
+
+    #[test]
+    fn array_iferror_and_lookup_error_rules() {
+        // 同形配列の代替値は位置ごとに使う
+        assert_eq!(eval("=SUM(IFERROR({#N/A,1/0},{10,20}))"), "30");
+        // スカラーの代替値は全要素に適用
+        assert_eq!(eval("=SUM(IFERROR({#N/A,1/0},5))"), "10");
+        // INDEX の第 1 引数がエラーなら伝播
+        assert_eq!(eval("=INDEX(NA(),2)"), "#N/A");
+        let types = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/types.xlsx"
+        ))
+        .expect("fixture");
+        // 単一セル参照でも出自を保つ（A1 は文字列 "02"）
+        assert_eq!(
+            eval_formula(&types, Some("Types"), "=SUM(INDEX(A1,1))").unwrap(),
+            "0"
+        );
+        // 近似一致でも範囲内のエラーは候補にしない
+        assert_eq!(eval("=MATCH(\"z\",{\"a\",#N/A},1)"), "1");
+        assert_eq!(eval("=MATCH(\"z\",{#N/A,\"b\"},1)"), "2");
+        // 検索値そのもののエラーは伝播
+        assert_eq!(eval("=MATCH(#N/A,{\"a\",\"b\"},0)"), "#N/A");
+        assert_eq!(eval("=VLOOKUP(\"a\",{#N/A,1;\"a\",2},2,FALSE)"), "2");
+        assert_eq!(eval("=VLOOKUP(\"a\",{#N/A,1;\"a\",2},2,TRUE)"), "2");
+    }
+
+    #[test]
+    fn rejects_oversized_dates_and_non_finite_literals() {
+        assert_eq!(eval("=DATE(10000,0,1)"), "#NUM!");
+        assert_eq!(eval("=ABS(1e999)"), "#NUM!");
+        assert_eq!(eval("=MIN(1e999)"), "#NUM!");
     }
 
     #[test]

@@ -42,8 +42,8 @@ xls2llm book.xlsm -e '=VLOOKUP(2,A1:B3,2,FALSE)' --sheet Data
   - `MATCH` / `VLOOKUP` の完全一致ではワイルドカード（`*` `?` `~`）を使えます。`INDEX` の行 0・列 0 は行全体・列全体を返します。
   - 外部ブック参照（`[Book.xlsx]Sheet1!A1`）と構造化参照（`Table1[列]`）は外部データ・テーブル定義を読まないため `#REF!` になります。
   - キャッシュのない数式セルは依存関係をたどって再計算します。循環参照は `#REF!`、未対応関数は `#UNIMPLEMENT!` になります。
-  - 評価エラー（`#VALUE!` / `#DIV/0!` / `#NAME?` など）は値として出力します（終了コードは 0）。構文エラーやブック読み込み・出力書き込みの失敗は終了コード 1 です。
-  - 評価制限（入れ子の深さ、1 回の評価で展開するセル数の上限 200 万）を超えた場合はエラー終了します（`#REF!` などの値にはせず、`IFERROR` でも捕捉できません）。
+  - 評価エラー（`#VALUE!` / `#DIV/0!` / `#NAME?` など）は値として出力します（終了コードは 0）。構文エラーやブック読み込み・出力書き込みの失敗は終了コード 1、引数の誤りは終了コード 2 です。
+  - 評価制限（入れ子の深さ 256、トークン数 4096、単一範囲 100 万セル、1 回の評価全体で累計 200 万セル）を超えた場合はエラー終了します（`#REF!` などの値にはせず、`IFERROR` でも捕捉できません）。
   - 対応関数の例: `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `IF`, `IFERROR`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `MOD`, `POWER`, `SQRT`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `LEN`, `LEFT`, `RIGHT`, `MID`, `TRIM`, `UPPER`, `LOWER`, `CONCATENATE`, `VALUE`, `SUBSTITUTE`, `REPLACE`, `VLOOKUP`, `INDEX`, `MATCH`, `ROWS`, `COLUMNS`, `DATE`, `YEAR`, `MONTH`, `DAY`, `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`, `ISNA`, `TRUE`, `FALSE`, `NA`, `PI`。
 
 ## 出力例

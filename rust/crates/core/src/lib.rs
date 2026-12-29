@@ -19,7 +19,7 @@ mod zipread;
 pub const DEFAULT_MAX_ROWS: usize = 500;
 pub const DEFAULT_MAX_COLS: usize = 100;
 
-/// JSON 出力で 1 シートに展開するセル数の上限。
+/// JSON 出力でブック全体に展開するセル数の上限（シートごとの合計）。
 const MAX_JSON_CELLS: u64 = 2_000_000;
 
 pub struct Options {
