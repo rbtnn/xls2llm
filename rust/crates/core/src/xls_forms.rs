@@ -128,22 +128,22 @@ impl Cfb {
             return Err("CFB: bad magic".to_string());
         }
 
-        let major = u16le(&data, 26).ok_or("CFB: truncated header")?;
-        let sector_shift = u16le(&data, 30).ok_or("CFB: truncated header")? as usize;
-        let mini_shift = u16le(&data, 32).ok_or("CFB: truncated header")? as usize;
+        let major = u16le(data, 26).ok_or("CFB: truncated header")?;
+        let sector_shift = u16le(data, 30).ok_or("CFB: truncated header")? as usize;
+        let mini_shift = u16le(data, 32).ok_or("CFB: truncated header")? as usize;
         if major != 3 && major != 4 {
             return Err(format!("CFB: unsupported major version {}", major));
         }
         let sector_size = 1usize << sector_shift;
         let mini_sector_size = 1usize << mini_shift;
-        let first_dir = u32le(&data, 48).ok_or("CFB: truncated header")?;
-        let mini_cutoff = u32le(&data, 56).ok_or("CFB: truncated header")?;
-        let first_minifat = u32le(&data, 60).ok_or("CFB: truncated header")?;
-        let first_difat = u32le(&data, 68).ok_or("CFB: truncated header")?;
+        let first_dir = u32le(data, 48).ok_or("CFB: truncated header")?;
+        let mini_cutoff = u32le(data, 56).ok_or("CFB: truncated header")?;
+        let first_minifat = u32le(data, 60).ok_or("CFB: truncated header")?;
+        let first_difat = u32le(data, 68).ok_or("CFB: truncated header")?;
 
         let mut fat_sectors = Vec::new();
         for i in 0..109 {
-            if let Some(v) = u32le(&data, 76 + i * 4) {
+            if let Some(v) = u32le(data, 76 + i * 4) {
                 if v != FREE && v != END && v != FATSECT && v != DIFSECT {
                     fat_sectors.push(v);
                 }
@@ -161,13 +161,13 @@ impl Cfb {
             }
             let per = sector_size / 4;
             for i in 0..per.saturating_sub(1) {
-                if let Some(v) = u32le(&data, off + i * 4) {
+                if let Some(v) = u32le(data, off + i * 4) {
                     if v != FREE && v != END && v != FATSECT && v != DIFSECT {
                         fat_sectors.push(v);
                     }
                 }
             }
-            difat = u32le(&data, off + (per - 1) * 4).unwrap_or(END);
+            difat = u32le(data, off + (per - 1) * 4).unwrap_or(END);
         }
 
         let mut fat = Vec::new();
@@ -179,11 +179,11 @@ impl Cfb {
                 return Err("CFB: FAT sector out of range".to_string());
             }
             for i in 0..sector_size / 4 {
-                fat.push(u32le(&data, off + i * 4).unwrap_or(FREE));
+                fat.push(u32le(data, off + i * 4).unwrap_or(FREE));
             }
         }
 
-        let dir_bytes = read_chain(first_dir, &fat, &data, sector_size)?;
+        let dir_bytes = read_chain(first_dir, &fat, data, sector_size)?;
         let mut entries = Vec::new();
         let count = dir_bytes.len() / 128;
         for i in 0..count {
@@ -226,7 +226,7 @@ impl Cfb {
         let mut mini_stream = Vec::new();
         if let Some(root) = entries.iter().find(|e| e.typ == 5) {
             if root.start != END && root.start != FREE && root.size > 0 {
-                let raw = read_chain(root.start, &fat, &data, sector_size)?;
+                let raw = read_chain(root.start, &fat, data, sector_size)?;
                 let n = std::cmp::min(root.size as usize, raw.len());
                 mini_stream.extend_from_slice(&raw[..n]);
             }
@@ -234,7 +234,7 @@ impl Cfb {
 
         let mut minifat = Vec::new();
         if first_minifat != END && first_minifat != FREE {
-            let raw = read_chain(first_minifat, &fat, &data, sector_size)?;
+            let raw = read_chain(first_minifat, &fat, data, sector_size)?;
             for i in 0..raw.len() / 4 {
                 minifat.push(u32le(&raw, i * 4).unwrap_or(FREE));
             }

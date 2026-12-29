@@ -950,9 +950,7 @@ impl FormulaBook {
                         found = Some(idx + 1);
                         break;
                     }
-                    if match_type > 0.0 && cmp < 0 {
-                        found = Some(idx + 1);
-                    } else if match_type < 0.0 && cmp > 0 {
+                    if (match_type > 0.0 && cmp < 0) || (match_type < 0.0 && cmp > 0) {
                         found = Some(idx + 1);
                     }
                 }

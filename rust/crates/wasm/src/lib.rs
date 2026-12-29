@@ -36,6 +36,8 @@ pub extern "C" fn xls2llm_alloc(len: usize) -> *mut u8 {
     Box::into_raw(boxed) as *mut u8
 }
 
+/// # Safety
+/// `ptr` は `xls2llm_alloc` が返したポインタか NULL で、`len` は確保時の長さと一致していること。
 #[no_mangle]
 pub unsafe extern "C" fn xls2llm_free(ptr: *mut u8, len: usize) {
     if ptr.is_null() {
@@ -45,11 +47,15 @@ pub unsafe extern "C" fn xls2llm_free(ptr: *mut u8, len: usize) {
     drop(Box::from_raw(slice));
 }
 
+/// # Safety
+/// `ptr` は `xls2llm_*` が返した結果ポインタか NULL で、`len` はその結果の長さと一致していること。
 #[no_mangle]
 pub unsafe extern "C" fn xls2llm_free_result(ptr: *mut u8, len: usize) {
     xls2llm_free(ptr, len);
 }
 
+/// # Safety
+/// `ptr` は `len` バイト以上の読み取り可能な領域を指すこと（`len == 0` なら NULL でもよい）。
 #[no_mangle]
 pub unsafe extern "C" fn xls2llm_render_markdown(ptr: *const u8, len: usize) -> u64 {
     let data = if len == 0 || ptr.is_null() {
@@ -63,6 +69,8 @@ pub unsafe extern "C" fn xls2llm_render_markdown(ptr: *const u8, len: usize) -> 
     }
 }
 
+/// # Safety
+/// `ptr` は `len` バイト以上の読み取り可能な領域を指すこと（`len == 0` なら NULL でもよい）。
 #[no_mangle]
 pub unsafe extern "C" fn xls2llm_read_form_controls(ptr: *const u8, len: usize) -> u64 {
     let data = if len == 0 || ptr.is_null() {
@@ -105,6 +113,8 @@ pub unsafe extern "C" fn xls2llm_read_form_controls(ptr: *const u8, len: usize) 
     }
 }
 
+/// # Safety
+/// `ptr` は `len` バイト以上の読み取り可能な領域を指すこと（`len == 0` なら NULL でもよい）。
 #[no_mangle]
 pub unsafe extern "C" fn xls2llm_parse_workbook(ptr: *const u8, len: usize) -> u64 {
     let data = if len == 0 || ptr.is_null() {
@@ -119,6 +129,8 @@ pub unsafe extern "C" fn xls2llm_parse_workbook(ptr: *const u8, len: usize) -> u
 }
 
 
+/// # Safety
+/// `ptr` / `sheet_ptr` / `expr_ptr` はそれぞれの長さ以上の読み取り可能な領域を指すこと（長さ 0 なら NULL でもよい）。
 #[no_mangle]
 pub unsafe extern "C" fn xls2llm_eval_formula(
     ptr: *const u8,

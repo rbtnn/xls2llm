@@ -358,7 +358,7 @@ fn check_parens(line: &LogicalLine, module: &str, diagnostics: &mut Vec<VbaDiagn
     }
 }
 
-fn trim_modifiers<'a>(tokens: &'a [Token]) -> &'a [Token] {
+fn trim_modifiers(tokens: &[Token]) -> &[Token] {
     let mut i = 0usize;
     while i < tokens.len() {
         let t = tokens[i].lower();
@@ -509,7 +509,7 @@ fn parse_proc_signature(tokens: &[Token]) -> Option<ProcSignature> {
     };
     let _ = kind;
     Some(ProcSignature {
-        name: name,
+        name,
         min_args,
         max_args,
         params,
@@ -868,8 +868,8 @@ fn analyze_module(
         }
 
         let first = line.tokens[0].lower();
-        if first == "end" {
-            if line.tokens.len() >= 2 {
+        if first == "end"
+            && line.tokens.len() >= 2 {
                 let what = line.tokens[1].lower();
                 let kind = match what.as_str() {
                     "sub" => Some("Sub"),
@@ -884,15 +884,13 @@ fn analyze_module(
                 };
                 if let Some(kind) = kind {
                     ensure_block_end(&mut m, kind, line.line, module, diagnostics);
-                    if matches!(kind, "Sub" | "Function" | "Property") {
-                        if m.proc_scopes.len() > 1 || !m.proc_scopes.is_empty() {
+                    if matches!(kind, "Sub" | "Function" | "Property")
+                        && (m.proc_scopes.len() > 1 || !m.proc_scopes.is_empty()) {
                             m.proc_scopes.pop();
                         }
-                    }
                     continue;
                 }
             }
-        }
 
         if first == "elseif" || first == "else" {
             if !matches!(m.blocks.last(), Some(b) if b.kind == "If") {
@@ -1071,14 +1069,13 @@ fn analyze_module(
 
         // GoTo / GoSub target collection
         for i in 0..line.tokens.len() {
-            if line.tokens[i].is_word("goto") || line.tokens[i].is_word("gosub") {
-                if i + 1 < line.tokens.len() && line.tokens[i + 1].kind == TokKind::Word {
+            if (line.tokens[i].is_word("goto") || line.tokens[i].is_word("gosub"))
+                && i + 1 < line.tokens.len() && line.tokens[i + 1].kind == TokKind::Word {
                     if let Some(p) = current_proc_mut(&mut m) {
                         p.gotos
                             .push((line.line, line.tokens[i + 1].text.to_ascii_lowercase()));
                     }
                 }
-            }
         }
     }
 

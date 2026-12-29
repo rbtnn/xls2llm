@@ -213,7 +213,7 @@ pub fn render_workbook(
         let mut r2;
         let mut c2;
         if let Some(ref spec) = opts.range {
-            let (a, b, c, d) = match parse_range_spec(spec, &defined_names) {
+            let parsed = match parse_range_spec(spec, &defined_names) {
                 Some(v) => v,
                 None => {
                     warnings.push(format!("Invalid --range: {}", spec));
@@ -224,10 +224,10 @@ pub fn render_workbook(
                 Some((s, e)) => (s.0, s.1, e.0, e.1),
                 None => (0, 0, 0, 0),
             };
-            r1 = a.unwrap_or(sr1);
-            c1 = b.unwrap_or(sc1);
-            r2 = c.unwrap_or(sr2);
-            c2 = d.unwrap_or(sc2);
+            r1 = parsed.r1.unwrap_or(sr1);
+            c1 = parsed.c1.unwrap_or(sc1);
+            r2 = parsed.r2.unwrap_or(sr2);
+            c2 = parsed.c2.unwrap_or(sc2);
         } else {
             match union_bounds(&range, formula_bounds.as_ref()) {
                 Some((s, e)) => {
@@ -592,10 +592,16 @@ fn code_fence(code: &str) -> String {
     fence
 }
 
-fn parse_range_spec(
-    spec: &str,
-    defined_names: &[(String, String)],
-) -> Option<(Option<u32>, Option<u32>, Option<u32>, Option<u32>)> {
+/// `--range` の指定を 0 始まりの境界に分解したもの。`None` は元の使用範囲を引き継ぐ。
+#[derive(Debug, Clone, Copy)]
+struct RangeSpec {
+    r1: Option<u32>,
+    c1: Option<u32>,
+    r2: Option<u32>,
+    c2: Option<u32>,
+}
+
+fn parse_range_spec(spec: &str, defined_names: &[(String, String)]) -> Option<RangeSpec> {
     let mut text = spec.trim().to_string();
     if let Some((_, f)) = defined_names
         .iter()
@@ -619,10 +625,9 @@ fn parse_range_spec(
     for part in parts {
         if let Some((r, c)) = parse_a1(part) {
             bounds.push((Some(r - 1), Some(c - 1)));
-        } else if let Some(c) = parse_col(part) {
-            bounds.push((None, Some(c - 1)));
         } else {
-            return None;
+            let c = parse_col(part)?;
+            bounds.push((None, Some(c - 1)));
         }
     }
     let (r1, c1) = bounds[0];
@@ -631,7 +636,7 @@ fn parse_range_spec(
     } else {
         (r1, c1)
     };
-    Some((r1, c1, r2, c2))
+    Some(RangeSpec { r1, c1, r2, c2 })
 }
 
 fn data_json(v: Option<&Data>) -> Json {
