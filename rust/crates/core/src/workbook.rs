@@ -83,25 +83,58 @@ pub(crate) struct WorkbookData {
     pub form_controls_error: Option<String>,
 }
 
-/// 密な `Range` を作らずに使用範囲の終端座標を取得できる形式（xlsx / xlsb）なら取得する。
+/// xlsx / xlsb はセルをストリーミングで走査し、値と数式の実際の終端座標を返す。
 ///
-/// JSON 出力のセル上限を、`worksheet_range` が巨大な矩形を確保する前に判定するために使う。
+/// 宣言された `<dimension>` / `BrtWsDim` は過少・過大・欠落があり得るため使わない。
+/// 走査できない形式・失敗時は `None`（呼び出し側で密化後に判定する）。
 fn sheet_end_without_loading<RS: std::io::Read + std::io::Seek>(
     wb: &mut calamine::Sheets<RS>,
     name: &str,
 ) -> Option<(u32, u32)> {
     use calamine::Sheets;
-    let dims = match wb {
-        Sheets::Xlsx(x) => x.worksheet_cells_reader(name).ok().map(|r| r.dimensions()),
-        Sheets::Xlsb(x) => x.worksheet_cells_reader(name).ok().map(|r| r.dimensions()),
-        _ => None,
-    }?;
-    let end = dims.end;
-    if end == (0, 0) {
-        None
-    } else {
-        Some(end)
+    let mut end: Option<(u32, u32)> = None;
+    let mut note = |pos: (u32, u32)| {
+        end = Some(match end {
+            Some(e) => (e.0.max(pos.0), e.1.max(pos.1)),
+            None => pos,
+        });
+    };
+    match wb {
+        Sheets::Xlsx(x) => {
+            let mut reader = x.worksheet_cells_reader(name).ok()?;
+            loop {
+                match reader.next_cell_with_formula() {
+                    Ok(Some(cell)) => note(cell.pos),
+                    Ok(None) => break,
+                    Err(_) => return None,
+                }
+            }
+        }
+        Sheets::Xlsb(x) => {
+            {
+                let mut reader = x.worksheet_cells_reader(name).ok()?;
+                loop {
+                    match reader.next_cell() {
+                        Ok(Some(cell)) => note(cell.get_position()),
+                        Ok(None) => break,
+                        Err(_) => return None,
+                    }
+                }
+            }
+            {
+                let mut reader = x.worksheet_cells_reader(name).ok()?;
+                loop {
+                    match reader.next_formula() {
+                        Ok(Some(cell)) => note(cell.get_position()),
+                        Ok(None) => break,
+                        Err(_) => return None,
+                    }
+                }
+            }
+        }
+        _ => return None,
     }
+    end
 }
 
 /// ブックを読み、`selected` があればそのシートだけを `sheets` に入れる。

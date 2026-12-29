@@ -105,7 +105,13 @@ fn read_directory(data: &[u8]) -> Result<Directory, String> {
     let mut cd_size = u32_at(data, eocd + 12).unwrap_or(0) as u64;
     let mut cd_offset = u32_at(data, eocd + 16).unwrap_or(0) as u64;
 
-    if entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+    // 件数 0xFFFF は「ちょうど 65,535 件の通常アーカイブ」でもあり得るので、
+    // ZIP64 ロケータがある場合だけ ZIP64 として扱う（サイズ・オフセットの
+    // センチネルはロケータ必須）。
+    let has_locator = eocd >= 20 && u32_at(data, eocd - 20) == Some(ZIP64_LOCATOR_SIG);
+    let need_zip64 =
+        cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF || (entries == 0xFFFF && has_locator);
+    if need_zip64 {
         let locator = eocd
             .checked_sub(20)
             .filter(|&p| u32_at(data, p) == Some(ZIP64_LOCATOR_SIG))
@@ -307,6 +313,16 @@ pub fn read_entry(data: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
             target = Some((entry, flags, name_at, name_len));
         }
         at = next;
+    }
+    // 宣言件数を読み終えた後にセントラルレコードが残っていれば件数不一致。
+    if at < cd.len() {
+        let rest = &cd[at..];
+        if rest.len() >= 4 && u32_at(rest, 0) == Some(CENTRAL_SIG) {
+            return Err("zip: central directory entry count mismatch".to_string());
+        }
+        if rest.iter().any(|&b| b != 0) {
+            return Err("zip: trailing bytes in central directory".to_string());
+        }
     }
     match target {
         Some((entry, flags, name_at, name_len)) => {
@@ -530,6 +546,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(got, b"zip64-entry-payload".repeat(3));
+    }
+
+    #[test]
+    fn rejects_understated_entry_count() {
+        // 2 件のアーカイブで件数だけ 1 に減らす（残りにセントラルレコードが残る）。
+        let mut zip = SAMPLE_ZIP.to_vec();
+        let eocd = eocd_offset(&zip);
+        zip[eocd + 8] = 1;
+        zip[eocd + 10] = 1;
+        let err = read_entry(&zip, "xl/vbaProject.bin").unwrap_err();
+        assert!(err.contains("count"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn rejects_zip64_local_size_without_extra() {
+        // ZIP64 フィクスチャのローカル extra を消す（サイズ 0xFFFFFFFF を解決できない）。
+        let mut zip = SAMPLE_ZIP64.to_vec();
+        let extra_len_at = 28usize;
+        zip[extra_len_at] = 0;
+        zip[extra_len_at + 1] = 0;
+        assert!(read_entry(&zip, "xl/vbaProject.bin").is_err());
     }
 
     #[test]
