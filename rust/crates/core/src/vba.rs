@@ -1,5 +1,4 @@
 use crate::xls_forms::Cfb;
-use std::io::{Cursor, Read};
 
 #[derive(Debug, Clone)]
 pub struct VbaModuleMeta {
@@ -289,13 +288,10 @@ fn project_from_cfb(cfb: &Cfb) -> Result<VbaProjectMeta, String> {
 }
 
 fn project_from_zip(data: &[u8]) -> Result<Option<VbaProjectMeta>, String> {
-    let mut zip = zip::ZipArchive::new(Cursor::new(data)).map_err(|e| e.to_string())?;
-    let mut entry = match zip.by_name("xl/vbaProject.bin") {
-        Ok(e) => e,
-        Err(_) => return Ok(None),
+    let bin = match crate::zipread::read_entry(data, "xl/vbaProject.bin")? {
+        Some(bin) => bin,
+        None => return Ok(None),
     };
-    let mut bin = Vec::new();
-    entry.read_to_end(&mut bin).map_err(|e| e.to_string())?;
     let cfb = Cfb::open(&bin)?;
     Ok(Some(project_from_cfb(&cfb)?))
 }
@@ -368,5 +364,56 @@ mod tests {
         let out = decompress(&data).unwrap();
         assert_eq!(out.len(), 4096);
         assert_eq!(out[0], 0x55);
+    }
+
+    /// stored エントリだけを持つ最小の zip を作る（テスト用）。
+    fn stored_zip(name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let crc = crate::zipread::crc32(payload);
+        let name = name.as_bytes();
+        let size = payload.len() as u32;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(payload);
+        let cd = out.len() as u32;
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[20, 3, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(name);
+        let cd_size = out.len() as u32 - cd;
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn zip_without_vba_entry_is_none() {
+        let zip = stored_zip("xl/workbook.xml", b"<workbook/>");
+        assert!(read_vba_metadata(&zip).unwrap().is_none());
+    }
+
+    #[test]
+    fn zip_with_broken_vba_entry_reports_error() {
+        let zip = stored_zip("xl/vbaProject.bin", b"not a compound file");
+        let err = read_vba_metadata(&zip).unwrap_err();
+        assert!(err.contains("CFB"), "unexpected error: {}", err);
     }
 }

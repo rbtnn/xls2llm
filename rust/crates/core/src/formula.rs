@@ -1162,7 +1162,7 @@ fn data_to_value(d: &Data) -> Value {
         Data::DateTime(dt) => Value::Number(dt.as_f64()),
         Data::DateTimeIso(s) => Value::Text(s.clone()),
         Data::DurationIso(s) => Value::Text(s.clone()),
-        Data::Error(e) => Value::Error(format!("{:?}", e)),
+        Data::Error(e) => Value::Error(e.to_string()),
     }
 }
 

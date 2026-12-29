@@ -1,4 +1,32 @@
 // Minimal WebAssembly loader for xls2llm-core. No wasm-bindgen runtime is required.
+//
+// calamine 0.41 の依存（zip 9 の getrandom と cfb の web-time）が wasm32 向けに
+// wasm-bindgen の最小シムを要求する。読み取り専用の経路では呼ばれないので、
+// 未使用のインポートだけをスタブで埋める。未知のインポートが増えた場合は
+// 起動時に落として気付けるようにする。
+const WINDGEN_STUBS = [
+  /^__wbindgen_describe/, // 型記述用（wasm-bindgen の JS グルー専用）
+  /^__wbindgen_object_drop_ref$/,
+  /^__wbindgen_externref_/, // externref テーブルの初期化
+  /jspi_spawn_poll/, // JSPI（未使用）
+  /__wbindgen_throw/, // ホスト側の throw
+];
+
+function wasmImports(module) {
+  const imports = {};
+  for (const { module: name, name: field } of WebAssembly.Module.imports(module)) {
+    if (!WINDGEN_STUBS.some((re) => re.test(field))) {
+      throw new Error(`xls2llm wasm: unexpected import ${name}.${field}`);
+    }
+    (imports[name] ||= {})[field] = /__wbindgen_throw/.test(field)
+      ? () => {
+          throw new Error('xls2llm wasm: host throw');
+        }
+      : () => 0;
+  }
+  return imports;
+}
+
 export async function createXls2Llm(source = new URL('./xls2llm_wasm.wasm', import.meta.url)) {
   let bytes;
   if (source instanceof ArrayBuffer) {
@@ -11,7 +39,8 @@ export async function createXls2Llm(source = new URL('./xls2llm_wasm.wasm', impo
     bytes = await response.arrayBuffer();
   }
 
-  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const module = await WebAssembly.compile(bytes);
+  const instance = await WebAssembly.instantiate(module, wasmImports(module));
   const e = instance.exports;
   const memory = e.memory;
   const decoder = new TextDecoder('utf-8');

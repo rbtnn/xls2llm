@@ -111,7 +111,7 @@ Option Explicit
 - ワークブックのメタデータ
 - シートの種類・可視状態・使用範囲
 - 使用範囲の TSV グリッド（セル位置を保持）
-- 数式セルの数式とキャッシュ値
+- 数式セルの数式とキャッシュ値（エラー値は `#NAME?` / `#DIV/0!` などの Excel 表記）
 - 名前定義
 - VBA モジュールのソースコード
 - VBA の参照設定、コードページ、プロジェクト名、モジュールメタデータ
@@ -123,10 +123,11 @@ Option Explicit
 ## 制限
 
 - **読み取り専用**です。VBA やセルの書き戻しは行いません。
-- VBA の展開とコード取得には `calamine`（BIFF8 の UTF-16 `PtgStr` 長さ計算を修正したローカルパッチ）を使用します。
+- VBA の展開とコード取得には `calamine` 0.41 を使用します。
   - モジュール種別は `standard` / `class/document/form` の粒度で取得します。`ThisWorkbook` とシートの完全な対応、フォームのコントロール情報は未取得です。
   - パスワード保護・デジタル署名の検出は未実装です。
 - セルの表示形式（`numFmt`）による表示文字列は未実装です。グリッドには生の値または数式を出します。
+- セルのエラー値は Excel の表記（`#NULL!` / `#DIV/0!` / `#VALUE!` / `#REF!` / `#NAME?` / `#NUM!` / `#N/A` / `#DATA!` / `#SPILL!` / `#CALC!` / `#BLOCKED!` / `#FIELD!` / `#UNKNOWN!`）で出力します。
 - `.xls` のフォームコントロールは BIFF8 の `OBJ` レコードから読みます。OptionButton のラベル文字列は汎用には取得しないため、連番と選択状態を出力します。
 - セルのコメント、結合セル、テーブル、入力規則、図形、ピボット、グラフは未実装です。
 - 数式エンジンは Excel の全関数・全表示形式を再現するものではありません。未対応関数は `#UNIMPLEMENT!` を返します。VBA のユーザー定義関数は評価できません。
@@ -168,6 +169,8 @@ const value = core.evalFormula(new Uint8Array(buf), '=SUM(A1:A10)', 'Sheet1');
 ```
 
 `msd-document-validator` では `readFormControls` と `parseWorkbook` を利用しています。
+
+`xls2llm.js` は wasm-bindgen のランタイムを使わずにインスタンス化します。calamine 0.41 の依存（`zip` 9 の `getrandom` と `cfb` の `web-time`）が wasm32 向けに wasm-bindgen の最小シムを要求するため、未使用のインポートだけをスタブで埋めています。未知のインポートが増えた場合は読み込み時に例外になります。
 
 ## VBA 静的解析
 
@@ -236,7 +239,6 @@ xls2llm/
 │   │   ├── core/           # workbook / Markdown / XLS forms
 │   │   ├── cli/            # xls2llm コマンド
 │   │   └── wasm/           # WebAssembly 出力
-│   ├── vendor/calamine/    # BIFF8 UTF-16 文字列の修正を含むローカルパッチ
 │   ├── build-wasm.sh
 │   └── README.md
 ├── tests/
