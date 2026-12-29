@@ -171,135 +171,211 @@ fn xlsx_read_combined<RS: std::io::Read + std::io::Seek>(
     }))
 }
 
-fn xlsx_read_values<RS: std::io::Read + std::io::Seek>(
+/// xlsx の値セルの終端だけを走査する（所有化しない）。失敗時は `Ok(false)`。
+fn xlsx_scan_values_extent<RS: std::io::Read + std::io::Seek>(
     x: &mut calamine::Xlsx<RS>,
     name: &str,
     base: u64,
     limit: u64,
-) -> Result<Option<Vec<calamine::Cell<Data>>>, Error> {
-    use calamine::{Cell, DataRef};
+    end: &mut Option<(u32, u32)>,
+) -> Result<bool, Error> {
+    use calamine::DataRef;
     let mut reader = match x.worksheet_cells_reader(name) {
         Ok(r) => r,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(false),
     };
-    let mut refs: Vec<((u32, u32), DataRef<'_>)> = Vec::new();
-    let mut end: Option<(u32, u32)> = None;
     loop {
         match reader.next_cell() {
             Ok(Some(cell)) => {
-                let pos = cell.get_position();
                 if matches!(cell.get_value(), DataRef::Empty) {
                     continue;
                 }
-                check_streamed_end(&mut end, pos, name, base, limit)?;
-                refs.push((pos, cell.get_value().clone()));
+                check_streamed_end(end, cell.get_position(), name, base, limit)?;
             }
-            Ok(None) => break,
-            Err(_) => return Ok(None),
+            Ok(None) => return Ok(true),
+            Err(_) => return Ok(false),
         }
     }
-    drop(reader);
-    Ok(Some(
-        refs.into_iter()
-            .map(|(pos, v)| Cell::new(pos, Data::from(v)))
-            .collect(),
-    ))
 }
 
-fn xlsx_read_formulas<RS: std::io::Read + std::io::Seek>(
+/// xlsx の数式セルの終端だけを走査する（所有化しない）。失敗時は `Ok(false)`。
+fn xlsx_scan_formulas_extent<RS: std::io::Read + std::io::Seek>(
     x: &mut calamine::Xlsx<RS>,
     name: &str,
     base: u64,
     limit: u64,
-) -> Result<Option<Vec<calamine::Cell<String>>>, Error> {
+    end: &mut Option<(u32, u32)>,
+) -> Result<bool, Error> {
     let mut reader = match x.worksheet_cells_reader(name) {
         Ok(r) => r,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(false),
     };
-    let mut formulas: Vec<calamine::Cell<String>> = Vec::new();
-    let mut end: Option<(u32, u32)> = None;
     loop {
         match reader.next_formula() {
             Ok(Some(cell)) => {
                 if cell.get_value().trim().is_empty() {
                     continue;
                 }
-                check_streamed_end(&mut end, cell.get_position(), name, base, limit)?;
-                formulas.push(cell);
+                check_streamed_end(end, cell.get_position(), name, base, limit)?;
             }
-            Ok(None) => break,
-            // 数式を読み切れなければ数式なしにする（途中までの結果は公開しない）。
-            Err(_) => return Ok(None),
+            Ok(None) => return Ok(true),
+            Err(_) => return Ok(false),
         }
     }
-    Ok(Some(formulas))
+}
+
+fn xlsx_read_values<RS: std::io::Read + std::io::Seek>(
+    x: &mut calamine::Xlsx<RS>,
+    name: &str,
+) -> Option<Vec<calamine::Cell<Data>>> {
+    use calamine::{Cell, DataRef};
+    let mut reader = x.worksheet_cells_reader(name).ok()?;
+    let mut refs: Vec<((u32, u32), DataRef<'_>)> = Vec::new();
+    loop {
+        match reader.next_cell() {
+            Ok(Some(cell)) => {
+                if matches!(cell.get_value(), DataRef::Empty) {
+                    continue;
+                }
+                refs.push((cell.get_position(), cell.get_value().clone()));
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    drop(reader);
+    Some(
+        refs.into_iter()
+            .map(|(pos, v)| Cell::new(pos, Data::from(v)))
+            .collect(),
+    )
+}
+
+fn xlsx_read_formulas<RS: std::io::Read + std::io::Seek>(
+    x: &mut calamine::Xlsx<RS>,
+    name: &str,
+) -> Option<Vec<calamine::Cell<String>>> {
+    let mut reader = x.worksheet_cells_reader(name).ok()?;
+    let mut formulas: Vec<calamine::Cell<String>> = Vec::new();
+    loop {
+        match reader.next_formula() {
+            Ok(Some(cell)) => {
+                if cell.get_value().trim().is_empty() {
+                    continue;
+                }
+                formulas.push(cell);
+            }
+            Ok(None) => return Some(formulas),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// xlsb の値セルの終端だけを走査する（所有化しない）。
+fn xlsb_scan_values_extent<RS: std::io::Read + std::io::Seek>(
+    x: &mut calamine::Xlsb<RS>,
+    name: &str,
+    base: u64,
+    limit: u64,
+    end: &mut Option<(u32, u32)>,
+) -> Result<bool, Error> {
+    use calamine::DataRef;
+    let mut reader = match x.worksheet_cells_reader(name) {
+        Ok(r) => r,
+        Err(_) => return Ok(false),
+    };
+    loop {
+        match reader.next_cell() {
+            Ok(Some(cell)) => {
+                if matches!(cell.get_value(), DataRef::Empty) {
+                    continue;
+                }
+                check_streamed_end(end, cell.get_position(), name, base, limit)?;
+            }
+            Ok(None) => return Ok(true),
+            Err(_) => return Ok(false),
+        }
+    }
+}
+
+/// xlsb の数式セルの終端だけを走査する（共有数式の参照セルも位置が返る）。
+fn xlsb_scan_formulas_extent<RS: std::io::Read + std::io::Seek>(
+    x: &mut calamine::Xlsb<RS>,
+    name: &str,
+    base: u64,
+    limit: u64,
+    end: &mut Option<(u32, u32)>,
+) -> Result<bool, Error> {
+    let mut reader = match x.worksheet_cells_reader(name) {
+        Ok(r) => r,
+        Err(_) => return Ok(false),
+    };
+    loop {
+        match reader.next_formula() {
+            Ok(Some(cell)) => {
+                check_streamed_end(end, cell.get_position(), name, base, limit)?;
+            }
+            Ok(None) => return Ok(true),
+            Err(_) => return Ok(false),
+        }
+    }
 }
 
 fn xlsb_read_values<RS: std::io::Read + std::io::Seek>(
     x: &mut calamine::Xlsb<RS>,
     name: &str,
-    base: u64,
-    limit: u64,
-) -> Result<Option<Vec<calamine::Cell<Data>>>, Error> {
+) -> Option<Vec<calamine::Cell<Data>>> {
     use calamine::{Cell, DataRef};
-    let mut reader = match x.worksheet_cells_reader(name) {
-        Ok(r) => r,
-        Err(_) => return Ok(None),
-    };
+    let mut reader = x.worksheet_cells_reader(name).ok()?;
     let mut refs: Vec<((u32, u32), DataRef<'_>)> = Vec::new();
-    let mut end: Option<(u32, u32)> = None;
     loop {
         match reader.next_cell() {
             Ok(Some(cell)) => {
-                let pos = cell.get_position();
                 if matches!(cell.get_value(), DataRef::Empty) {
                     continue;
                 }
-                check_streamed_end(&mut end, pos, name, base, limit)?;
-                refs.push((pos, cell.get_value().clone()));
+                refs.push((cell.get_position(), cell.get_value().clone()));
             }
             Ok(None) => break,
-            Err(_) => return Ok(None),
+            Err(_) => return None,
         }
     }
     drop(reader);
-    Ok(Some(
+    Some(
         refs.into_iter()
             .map(|(pos, v)| Cell::new(pos, Data::from(v)))
             .collect(),
-    ))
+    )
 }
 
+/// xlsb の数式を解決済みで読む（`worksheet_formula` と同じ結果）。
+///
+/// `next_formula()` は共有・配列数式の参照セルを空で返すため `formulas()` を使う。
+/// 予算は事前の終端走査で確定済み。
 fn xlsb_read_formulas<RS: std::io::Read + std::io::Seek>(
     x: &mut calamine::Xlsb<RS>,
     name: &str,
-    base: u64,
-    limit: u64,
-) -> Result<Option<Vec<calamine::Cell<String>>>, Error> {
-    let mut reader = match x.worksheet_cells_reader(name) {
-        Ok(r) => r,
-        Err(_) => return Ok(None),
-    };
-    // `next_formula()` は共有・配列数式の参照セルを空で返すため、解決済みの
-    // `formulas()` を使う（`worksheet_formula` と同じ結果になる）。
-    let cells = match reader.formulas() {
-        Ok(c) => c,
-        Err(_) => return Ok(None),
-    };
-    let mut end: Option<(u32, u32)> = None;
-    for cell in &cells {
-        if cell.get_value().trim().is_empty() {
-            continue;
-        }
-        check_streamed_end(&mut end, cell.get_position(), name, base, limit)?;
+) -> Option<Vec<calamine::Cell<String>>> {
+    let mut reader = x.worksheet_cells_reader(name).ok()?;
+    match reader.formulas() {
+        Ok(cells) => Some(
+            cells
+                .into_iter()
+                .filter(|c| !c.get_value().trim().is_empty())
+                .collect(),
+        ),
+        Err(_) => None,
     }
-    Ok(Some(cells))
 }
 
 /// xlsx / xlsb のシートをストリーミングで読み、密な `Range` を自分で作る。
 ///
-/// 値も数式もない（書式だけの）セルは数えない。走査中に上限を超えた時点で打ち切る。
-/// 対象外の形式は `Unsupported`。
+/// - 値も数式もない（書式だけの）セルは数えない。
+/// - 予算は値と数式の和集合の終端で判定し、超過した時点で打ち切る。
+///   所有化（共有文字列の複製）は予算確認後に行う。
+/// - 値が読めないシートは従来の `worksheet_range` エラー時と同じく、
+///   数式も読まずに読み込み失敗として扱う。
+/// - 対象外の形式は `Unsupported`。
 fn read_sheet_streaming<RS: std::io::Read + std::io::Seek>(
     wb: &mut calamine::Sheets<RS>,
     name: &str,
@@ -322,11 +398,35 @@ fn read_sheet_streaming<RS: std::io::Read + std::io::Seek>(
     };
     match wb {
         Sheets::Xlsx(x) => {
-            // まず 1 パス（値+数式）。失敗したら値・数式を独立に上限付きで読み直す。
+            // グラフシートなどは空シートとして扱う（calamine の worksheet_range と同じ）。
+            match x.worksheet_cells_reader(name) {
+                Ok(_) => {}
+                Err(calamine::XlsxError::NotAWorksheet(_)) => {
+                    return Ok(StreamResult::Sheet(StreamedSheet {
+                        range: calamine::Range::empty(),
+                        formulas: Some(calamine::Range::empty()),
+                    }))
+                }
+                Err(_) => {
+                    return Ok(StreamResult::ReadError(format!(
+                        "failed to read sheet `{}`",
+                        name
+                    )))
+                }
+            }
+            // まず 1 パス（値+数式）。失敗したら終端だけを個別に走査してから読み直す。
             if let Some(sheet) = xlsx_read_combined(x, name, base, limit)? {
                 return Ok(StreamResult::Sheet(sheet));
             }
-            let values = match xlsx_read_values(x, name, base, limit)? {
+            let mut end: Option<(u32, u32)> = None;
+            if !xlsx_scan_values_extent(x, name, base, limit, &mut end)? {
+                return Ok(StreamResult::ReadError(format!(
+                    "failed to read sheet `{}`",
+                    name
+                )));
+            }
+            let formulas_ok = xlsx_scan_formulas_extent(x, name, base, limit, &mut end)?;
+            let values = match xlsx_read_values(x, name) {
                 Some(v) => v,
                 None => {
                     return Ok(StreamResult::ReadError(format!(
@@ -335,11 +435,23 @@ fn read_sheet_streaming<RS: std::io::Read + std::io::Seek>(
                     )))
                 }
             };
-            let formulas = xlsx_read_formulas(x, name, base, limit)?;
+            let formulas = if formulas_ok {
+                xlsx_read_formulas(x, name)
+            } else {
+                None
+            };
             Ok(StreamResult::Sheet(build(values, formulas)?))
         }
         Sheets::Xlsb(x) => {
-            let values = match xlsb_read_values(x, name, base, limit)? {
+            let mut end: Option<(u32, u32)> = None;
+            if !xlsb_scan_values_extent(x, name, base, limit, &mut end)? {
+                return Ok(StreamResult::ReadError(format!(
+                    "failed to read sheet `{}`",
+                    name
+                )));
+            }
+            let formulas_ok = xlsb_scan_formulas_extent(x, name, base, limit, &mut end)?;
+            let values = match xlsb_read_values(x, name) {
                 Some(v) => v,
                 None => {
                     return Ok(StreamResult::ReadError(format!(
@@ -348,7 +460,11 @@ fn read_sheet_streaming<RS: std::io::Read + std::io::Seek>(
                     )))
                 }
             };
-            let formulas = xlsb_read_formulas(x, name, base, limit)?;
+            let formulas = if formulas_ok {
+                xlsb_read_formulas(x, name)
+            } else {
+                None
+            };
             Ok(StreamResult::Sheet(build(values, formulas)?))
         }
         _ => Ok(StreamResult::Unsupported),

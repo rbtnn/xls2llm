@@ -2844,15 +2844,21 @@ mod tests {
         ))
         .expect("fixture");
         let mut book = FormulaBook::open(&bytes).unwrap();
-        // N0 -> N1 -> ... -> N9 -> A1（A1 は文字列 "02" のセル）ではなく
-        // 文字列セルを参照する名前の連鎖を作る（types.xlsx の A1 相当は eval.xlsx の B1）。
-        book.names.insert("N9".to_string(), "Data!$B$1".to_string());
+        // セル番地と衝突しない名前で 10 段の別名チェーンを作る（末端は B1 = "Hello"）。
+        book.names
+            .insert("_ALIAS9".to_string(), "Data!$B$1".to_string());
         for i in (0..9).rev() {
-            book.names.insert(format!("N{}", i), format!("=N{}", i + 1));
+            book.names
+                .insert(format!("_ALIAS{}", i), format!("=_ALIAS{}", i + 1));
         }
-        // B1 は文字列 "Hello" なので、参照として扱われれば SUM は無視して 0 になる。
+        // 値の評価は末端まで解決できる。
         assert_eq!(
-            book.eval(Some("Data"), "=SUM(INDEX(N0,1))")
+            book.eval(Some("Data"), "=_Alias0").unwrap().to_display(),
+            "Hello"
+        );
+        // 参照に解決されるので集計では文字列が無視される。
+        assert_eq!(
+            book.eval(Some("Data"), "=SUM(INDEX(_Alias0,1))")
                 .unwrap()
                 .to_display(),
             "0"

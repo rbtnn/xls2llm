@@ -643,6 +643,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_zip64_with_bad_declared_size() {
+        let mut zip = SAMPLE_ZIP64.to_vec();
+        // ZIP64 EOCD のサイズ（z64+4）を 44 未満にする → ロケータとして認めない。
+        let z64 = 0xbausize;
+        zip[z64 + 4] = 40;
+        assert!(read_entry(&zip, "xl/vbaProject.bin").is_err());
+    }
+
+    #[test]
+    fn rejects_zip64_locator_position_mismatch() {
+        // ZIP64 EOCD とロケータの間に 4 バイト挟む → ロケータの直前で終わらない。
+        let zip = SAMPLE_ZIP64.to_vec();
+        let locator = zip.len() - 20 - 22; // locator の位置
+        let mut out = zip[..locator].to_vec();
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&zip[locator..]);
+        assert!(read_entry(&out, "xl/vbaProject.bin").is_err());
+    }
+
+    #[test]
     fn rejects_entry_count_mismatch() {
         let mut zip = SAMPLE_ZIP.to_vec();
         let eocd = eocd_offset(&zip);
