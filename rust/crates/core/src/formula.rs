@@ -3046,10 +3046,7 @@ fn text(name: &str, vals: &[Value]) -> Result<Value, String> {
             } else {
                 // SEARCH: 開始位置より後ろだけを対象に、大文字小文字を無視して
                 // ワイルドカード（* ? ~）で探す。
-                match search_wildcard(&needle, &hay_chars[start..], 0)? {
-                    Some(i) => Some(start + i),
-                    None => None,
-                }
+                search_wildcard(&needle, &hay_chars[start..], 0)?.map(|i| start + i)
             };
             match pos {
                 Some(i) => Ok(Value::Number((i + 1) as f64)),
