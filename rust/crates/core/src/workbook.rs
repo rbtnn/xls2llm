@@ -325,6 +325,12 @@ fn xlsb_read_values<RS: std::io::Read + std::io::Seek>(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// テスト用: このスレッドでの `xlsb_read_formulas` の呼び出し回数。
+    pub(crate) static XLSB_FORMULA_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// xlsb の数式を解決済みで読む（`worksheet_formula` と同じ結果）。
 ///
 /// `next_formula()` は共有・配列数式の参照セルを空で返すため `formulas()` を使う。
@@ -333,6 +339,8 @@ fn xlsb_read_formulas<RS: std::io::Read + std::io::Seek>(
     x: &mut calamine::Xlsb<RS>,
     name: &str,
 ) -> Option<Vec<calamine::Cell<String>>> {
+    #[cfg(test)]
+    XLSB_FORMULA_READS.with(|c| c.set(c.get() + 1));
     let mut reader = x.worksheet_cells_reader(name).ok()?;
     // calamine の `worksheet_formula` と同じく、`formulas()` の結果をそのまま使う。
     reader.formulas().ok()
@@ -694,17 +702,23 @@ mod tests {
         let formulas = wb.worksheet_formula("Named Ranges").unwrap();
         let bounds = union_bounds(&range, Some(&formulas)).unwrap();
         let cells = (bounds.1 .0 as u64 + 1) * (bounds.1 .1 as u64 + 1);
+        // 上限内なら数式解決を 1 回だけ呼ぶ。
+        XLSB_FORMULA_READS.with(|c| c.set(0));
         let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(&bytes[..])).unwrap();
         assert!(matches!(
             read_sheet_streaming(&mut wb, "Named Ranges", 0, cells).unwrap(),
             StreamResult::Sheet(_)
         ));
+        assert_eq!(XLSB_FORMULA_READS.with(|c| c.get()), 1);
+        // 上限超過なら数式解決は呼ばない。
+        XLSB_FORMULA_READS.with(|c| c.set(0));
         let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(&bytes[..])).unwrap();
         let err = match read_sheet_streaming(&mut wb, "Named Ranges", 0, cells - 1) {
             Err(e) => e,
             Ok(_) => panic!("expected TooLarge"),
         };
         assert!(matches!(err, Error::TooLarge(_)));
+        assert_eq!(XLSB_FORMULA_READS.with(|c| c.get()), 0);
     }
 
     #[test]
@@ -737,6 +751,7 @@ mod tests {
                 }
             }
         }
+        assert!(!formula_cells.is_empty(), "fixture has no formulas");
         for pos in &formula_cells {
             assert!(
                 value_positions.contains(pos),
