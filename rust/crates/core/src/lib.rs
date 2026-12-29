@@ -413,24 +413,61 @@ fn formula_text(f: &str) -> String {
     }
 }
 
-fn data_text(v: &Data) -> String {
-    match v {
-        Data::Empty => String::new(),
-        Data::String(s) => s.clone(),
-        Data::Int(i) => i.to_string(),
-        Data::Float(f) => f.to_string(),
-        Data::Bool(b) => {
-            if *b {
-                "TRUE".to_string()
-            } else {
-                "FALSE".to_string()
-            }
+/// セルの値を Markdown / JSON の両方で扱いやすい形に正規化したもの。
+enum CellValue {
+    Empty,
+    Text(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Error(String),
+}
+
+impl CellValue {
+    fn from_data(v: Option<&Data>) -> CellValue {
+        match v {
+            None | Some(Data::Empty) => CellValue::Empty,
+            Some(Data::String(s)) => CellValue::Text(s.clone()),
+            Some(Data::Int(i)) => CellValue::Int(*i),
+            Some(Data::Float(f)) => CellValue::Float(*f),
+            Some(Data::Bool(b)) => CellValue::Bool(*b),
+            Some(Data::DateTime(dt)) => CellValue::Float(dt.as_f64()),
+            Some(Data::DateTimeIso(s)) | Some(Data::DurationIso(s)) => CellValue::Text(s.clone()),
+            Some(Data::Error(e)) => CellValue::Error(e.to_string()),
         }
-        Data::DateTime(dt) => dt.as_f64().to_string(),
-        Data::DateTimeIso(s) => s.clone(),
-        Data::DurationIso(s) => s.clone(),
-        Data::Error(e) => e.to_string(),
     }
+
+    fn to_text(&self) -> String {
+        match self {
+            CellValue::Empty => String::new(),
+            CellValue::Text(s) => s.clone(),
+            CellValue::Int(i) => i.to_string(),
+            CellValue::Float(f) => f.to_string(),
+            CellValue::Bool(b) => {
+                if *b {
+                    "TRUE".to_string()
+                } else {
+                    "FALSE".to_string()
+                }
+            }
+            CellValue::Error(e) => e.clone(),
+        }
+    }
+
+    fn to_json(&self) -> Json {
+        match self {
+            CellValue::Empty => Json::Null,
+            CellValue::Text(s) => Json::str(s.clone()),
+            CellValue::Int(i) => Json::int(*i),
+            CellValue::Float(f) => Json::float(*f),
+            CellValue::Bool(b) => Json::bool(*b),
+            CellValue::Error(e) => Json::str(e.clone()),
+        }
+    }
+}
+
+fn data_text(v: &Data) -> String {
+    CellValue::from_data(Some(v)).to_text()
 }
 
 fn tsv_escape(s: &str) -> String {
@@ -523,17 +560,7 @@ fn parse_range_spec(spec: &str, defined_names: &[(String, String)]) -> Option<Ra
 }
 
 fn data_json(v: Option<&Data>) -> Json {
-    match v {
-        None | Some(Data::Empty) => Json::Null,
-        Some(Data::Int(i)) => Json::int(*i),
-        Some(Data::Float(f)) => Json::float(*f),
-        Some(Data::String(s)) => Json::str(s.clone()),
-        Some(Data::Bool(b)) => Json::bool(*b),
-        Some(Data::DateTime(dt)) => Json::float(dt.as_f64()),
-        Some(Data::DateTimeIso(s)) => Json::str(s.clone()),
-        Some(Data::DurationIso(s)) => Json::str(s.clone()),
-        Some(Data::Error(e)) => Json::str(e.to_string()),
-    }
+    CellValue::from_data(v).to_json()
 }
 
 pub fn form_control_json(c: &xls_forms::XlsFormControl) -> Json {
