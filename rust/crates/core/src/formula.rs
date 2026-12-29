@@ -1267,6 +1267,106 @@ impl FormulaBook {
             return Ok(v);
         }
 
+        if fn_name == "IFNA" {
+            if args.len() < 2 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let v = self.eval_node(&args[0], sheet)?;
+            if let Some(code) = v.scalar_error() {
+                if code == "#N/A" {
+                    return self.eval_node(&args[1], sheet);
+                }
+                return Ok(Value::err(&code));
+            }
+            return Ok(v);
+        }
+        if fn_name == "IFS" {
+            if args.len() < 2 || args.len() % 2 != 0 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            for pair in args.chunks(2) {
+                let cond = self.eval_node(&pair[0], sheet)?;
+                if let Some(code) = cond.scalar_error() {
+                    return Ok(Value::err(&code));
+                }
+                if cond.to_bool()? {
+                    return self.eval_node(&pair[1], sheet);
+                }
+            }
+            return Ok(Value::err("#N/A"));
+        }
+        if fn_name == "SWITCH" {
+            if args.len() < 3 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let expr = self.eval_node(&args[0], sheet)?;
+            if let Some(code) = expr.scalar_error() {
+                return Ok(Value::err(&code));
+            }
+            let rest = &args[1..];
+            let pairs = rest.len() / 2;
+            for i in 0..pairs {
+                let case = self.eval_node(&rest[i * 2], sheet)?;
+                if let Some(code) = case.scalar_error() {
+                    return Ok(Value::err(&code));
+                }
+                if compare_values(&case, &expr) == 0 {
+                    return self.eval_node(&rest[i * 2 + 1], sheet);
+                }
+            }
+            if rest.len() % 2 == 1 {
+                return self.eval_node(&rest[rest.len() - 1], sheet);
+            }
+            return Ok(Value::err("#N/A"));
+        }
+        if fn_name == "CHOOSE" {
+            if args.len() < 2 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let idx = self.eval_node(&args[0], sheet)?;
+            if let Some(code) = idx.scalar_error() {
+                return Ok(Value::err(&code));
+            }
+            let n = idx.to_number()?;
+            if !n.is_finite() || n < 1.0 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let n = n.trunc() as usize;
+            return match args.get(n) {
+                Some(node) => self.eval_node(node, sheet),
+                None => Ok(Value::err("#VALUE!")),
+            };
+        }
+        if fn_name == "ROW" || fn_name == "COLUMN" {
+            let is_row = fn_name == "ROW";
+            if args.is_empty() {
+                return Ok(match self.anchor {
+                    Some((r, c)) => Value::Number(if is_row {
+                        (r + 1) as f64
+                    } else {
+                        (c + 1) as f64
+                    }),
+                    None => Value::err("#VALUE!"),
+                });
+            }
+            if let Node::Ref(r) = &args[0] {
+                let n = if is_row {
+                    if r.r1 == 0 {
+                        1
+                    } else {
+                        r.r1
+                    }
+                } else if r.c1 == 0 {
+                    1
+                } else {
+                    r.c1
+                };
+                return Ok(Value::Number(n as f64));
+            }
+            // 参照以外（動的な範囲）は位置情報がないので #VALUE!。
+            return Ok(Value::err("#VALUE!"));
+        }
+
         let mut vals = Vec::new();
         for a in args {
             vals.push(self.eval_node(a, sheet)?);
@@ -1275,7 +1375,32 @@ impl FormulaBook {
         // SUM/AVERAGE/MIN/MAX/AND/OR は Value::Error として返す）。
         let range_error_tolerant = matches!(
             fn_name.as_str(),
-            "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" | "AND" | "OR"
+            "SUM"
+                | "AVERAGE"
+                | "MIN"
+                | "MAX"
+                | "COUNT"
+                | "COUNTA"
+                | "AND"
+                | "OR"
+                | "PRODUCT"
+                | "MEDIAN"
+                | "STDEV"
+                | "STDEV.S"
+                | "STDEV.P"
+                | "VAR"
+                | "VAR.S"
+                | "VAR.P"
+                | "SUMIF"
+                | "SUMIFS"
+                | "COUNTIF"
+                | "COUNTIFS"
+                | "AVERAGEIF"
+                | "AVERAGEIFS"
+                | "COUNTBLANK"
+                | "SUMPRODUCT"
+                | "CONCAT"
+                | "TEXTJOIN"
         );
         // エラーを検査する関数（IS*）と、範囲から 1 セルを選ぶ INDEX は
         // 引数のエラーで短絡しない。
@@ -1301,7 +1426,22 @@ impl FormulaBook {
         // 平坦化が必要な関数だけ、確保前にセル数を予算へ計上してから実体化する。
         let needs_flat = matches!(
             fn_name.as_str(),
-            "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" | "AND" | "OR"
+            "SUM"
+                | "AVERAGE"
+                | "MIN"
+                | "MAX"
+                | "COUNT"
+                | "COUNTA"
+                | "AND"
+                | "OR"
+                | "PRODUCT"
+                | "MEDIAN"
+                | "STDEV"
+                | "STDEV.S"
+                | "STDEV.P"
+                | "VAR"
+                | "VAR.S"
+                | "VAR.P"
         );
         let flat = if needs_flat {
             let flat_len: u64 = vals
@@ -1337,18 +1477,24 @@ fn call_function(
     limit: u64,
 ) -> Result<Value, String> {
     match name {
-        "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" => aggregate(name, flat),
-        "AND" | "OR" | "NOT" => logic(name, vals, flat),
-        "ABS" | "INT" | "SQRT" | "MOD" | "POWER" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" => {
-            numeric(name, vals)
+        "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" | "PRODUCT" => aggregate(name, flat),
+        "MEDIAN" | "STDEV" | "STDEV.S" | "STDEV.P" | "VAR" | "VAR.S" | "VAR.P" => stats(name, flat),
+        "SUMPRODUCT" | "COUNTBLANK" => stats_ranges(name, vals, expanded, limit),
+        "SUMIF" | "SUMIFS" | "COUNTIF" | "COUNTIFS" | "AVERAGEIF" | "AVERAGEIFS" => {
+            conditional(name, vals, expanded, limit)
         }
+        "AND" | "OR" | "NOT" => logic(name, vals, flat),
+        "ABS" | "INT" | "SQRT" | "MOD" | "POWER" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC"
+        | "SIGN" | "EXP" | "LN" | "LOG" | "LOG10" => numeric(name, vals),
         "LEN" | "TRIM" | "UPPER" | "LOWER" | "VALUE" | "LEFT" | "RIGHT" | "MID" | "CONCATENATE"
-        | "SUBSTITUTE" | "REPLACE" => text(name, vals),
+        | "SUBSTITUTE" | "REPLACE" | "TEXT" | "CONCAT" | "TEXTJOIN" | "FIND" | "SEARCH"
+        | "EXACT" => text(name, vals),
         "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" => info(name, vals),
-        "ROWS" | "COLUMNS" | "INDEX" | "MATCH" | "VLOOKUP" => {
+        "ROWS" | "COLUMNS" | "INDEX" | "MATCH" | "VLOOKUP" | "HLOOKUP" => {
             lookup(name, vals, expanded, from_ref, limit)
         }
-        "DATE" | "YEAR" | "MONTH" | "DAY" => date(name, vals),
+        "DATE" | "YEAR" | "MONTH" | "DAY" | "TIME" | "HOUR" | "MINUTE" | "SECOND" | "WEEKDAY"
+        | "TODAY" | "NOW" => date(name, vals),
         "TRUE" | "FALSE" | "NA" | "PI" => constant(name),
         _ => Ok(Value::err("#UNIMPLEMENT!")),
     }
@@ -1380,7 +1526,34 @@ fn first_arg(vals: &[Value]) -> Value {
         .unwrap_or(Value::Empty)
 }
 
-/// `SUM` / `AVERAGE` / `MIN` / `MAX` / `COUNT` / `COUNTA`
+/// 集計用に数値だけを集める（範囲内の文字列・論理値は無視、直接引数は変換、エラーは伝播）。
+fn collect_numbers(flat: &[ArgValue]) -> Result<Vec<f64>, String> {
+    let mut nums: Vec<f64> = Vec::new();
+    for arg in flat {
+        match &arg.value {
+            Value::Error(e) => return Err(e.clone()),
+            Value::Number(n) => nums.push(*n),
+            Value::Empty => {}
+            Value::Text(t) => {
+                if !arg.from_range {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        nums.push(t.parse::<f64>().map_err(|_| "#VALUE!".to_string())?);
+                    }
+                }
+            }
+            Value::Bool(_) => {
+                if !arg.from_range {
+                    nums.push(arg.value.to_number()?);
+                }
+            }
+            Value::Range(_) => {}
+        }
+    }
+    Ok(nums)
+}
+
+/// `SUM` / `AVERAGE` / `MIN` / `MAX` / `COUNT` / `COUNTA` / `PRODUCT`
 ///
 /// 範囲内の文字列・論理値は無視し、直接の引数は数値に変換する。
 /// `SUM` / `AVERAGE` / `MIN` / `MAX` は範囲内のエラーを伝播するが、
@@ -1408,27 +1581,16 @@ fn aggregate(name: &str, flat: &[ArgValue]) -> Result<Value, String> {
         return Ok(Value::Number(n as f64));
     }
 
-    let mut nums: Vec<f64> = Vec::new();
-    for arg in flat {
-        match &arg.value {
-            Value::Error(e) => return Err(e.clone()),
-            Value::Number(n) => nums.push(*n),
-            Value::Empty => {}
-            Value::Text(t) => {
-                if !arg.from_range {
-                    let t = t.trim();
-                    if !t.is_empty() {
-                        nums.push(t.parse::<f64>().map_err(|_| "#VALUE!".to_string())?);
-                    }
-                }
-            }
-            Value::Bool(_) => {
-                if !arg.from_range {
-                    nums.push(arg.value.to_number()?);
-                }
-            }
-            Value::Range(_) => {}
+    let nums = collect_numbers(flat)?;
+    if name == "PRODUCT" {
+        if nums.is_empty() {
+            return Ok(Value::Number(0.0));
         }
+        let mut p = 1.0f64;
+        for n in &nums {
+            p *= *n;
+        }
+        return finite_number(p);
     }
     let sum: f64 = nums.iter().sum();
     if matches!(name, "SUM" | "AVERAGE") && !sum.is_finite() {
@@ -1488,6 +1650,262 @@ fn logic(name: &str, vals: &[Value], flat: &[ArgValue]) -> Result<Value, String>
     Ok(Value::Bool(acc))
 }
 
+/// `MEDIAN` / `STDEV` / `STDEV.S` / `STDEV.P` / `VAR` / `VAR.S` / `VAR.P`
+fn stats(name: &str, flat: &[ArgValue]) -> Result<Value, String> {
+    let nums = collect_numbers(flat)?;
+    match name {
+        "MEDIAN" => {
+            if nums.is_empty() {
+                return Ok(Value::err("#NUM!"));
+            }
+            let mut sorted = nums.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mid = sorted.len() / 2;
+            let m = if sorted.len() % 2 == 1 {
+                sorted[mid]
+            } else {
+                (sorted[mid - 1] + sorted[mid]) / 2.0
+            };
+            finite_number(m)
+        }
+        _ => {
+            let population = matches!(name, "STDEV.P" | "VAR.P");
+            let want_stdev = matches!(name, "STDEV" | "STDEV.S" | "STDEV.P");
+            if (population && nums.is_empty()) || (!population && nums.len() < 2) {
+                return Ok(Value::err("#DIV/0!"));
+            }
+            let n = nums.len() as f64;
+            let mean = nums.iter().sum::<f64>() / n;
+            let ss: f64 = nums.iter().map(|x| (x - mean) * (x - mean)).sum();
+            let denom = if population { n } else { n - 1.0 };
+            let var = ss / denom;
+            let result = if want_stdev { var.sqrt() } else { var };
+            finite_number(result)
+        }
+    }
+}
+
+/// 範囲をそのまま使う統計関数（`SUMPRODUCT` / `COUNTBLANK`）。
+fn stats_ranges(
+    name: &str,
+    vals: &[Value],
+    expanded: &mut u64,
+    limit: u64,
+) -> Result<Value, String> {
+    match name {
+        "COUNTBLANK" => {
+            if vals.is_empty() {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let cells = flatten_cells(&vals[0]);
+            charge(expanded, cells.len() as u64, limit)?;
+            let n = cells
+                .iter()
+                .filter(|v| match v.scalar() {
+                    Value::Empty => true,
+                    Value::Text(t) => t.is_empty(),
+                    _ => false,
+                })
+                .count();
+            Ok(Value::Number(n as f64))
+        }
+        _ => {
+            // SUMPRODUCT: 同じ長さの配列の要素ごとの積を合計する
+            if vals.is_empty() {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let arrays: Vec<Vec<&Value>> = vals.iter().map(flatten_cells).collect();
+            let total: u64 = arrays.iter().map(|a| a.len() as u64).sum();
+            charge(expanded, total, limit)?;
+            let n = arrays[0].len();
+            if arrays.iter().any(|a| a.len() != n) {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let mut sum = 0.0f64;
+            for i in 0..n {
+                let mut prod = 1.0f64;
+                for a in &arrays {
+                    match a[i].scalar() {
+                        Value::Error(e) => return Err(e.clone()),
+                        Value::Number(x) => prod *= x,
+                        // 非数値は 0 として扱う（Excel と同じ）
+                        _ => {
+                            prod = 0.0;
+                        }
+                    }
+                }
+                sum += prod;
+            }
+            finite_number(sum)
+        }
+    }
+}
+
+fn flatten_cells(v: &Value) -> Vec<&Value> {
+    match v {
+        Value::Range(rows) => rows.iter().flat_map(|r| r.iter()).collect(),
+        other => vec![other],
+    }
+}
+
+/// 条件式（`">5"` など）を演算子と残りに分ける。
+fn split_criteria_op(s: &str) -> (&str, &str) {
+    for op in [">=", "<=", "<>", ">", "<", "="] {
+        if let Some(rest) = s.strip_prefix(op) {
+            return (op, rest);
+        }
+    }
+    ("=", s)
+}
+
+/// `SUMIF` 系の条件一致判定（大文字小文字を区別しない、ワイルドカード対応）。
+fn criteria_match(cell: &Value, criteria: &Value) -> bool {
+    let cell = cell.scalar();
+    match criteria.scalar() {
+        Value::Number(n) => match cell {
+            Value::Number(x) => x == n,
+            Value::Text(t) => t.trim().parse::<f64>().map(|x| x == *n).unwrap_or(false),
+            _ => false,
+        },
+        Value::Bool(b) => matches!(cell, Value::Bool(x) if x == b),
+        Value::Empty => matches!(cell, Value::Empty),
+        Value::Error(_) | Value::Range(_) => false,
+        Value::Text(s) => {
+            let (op, rest) = split_criteria_op(s);
+            let matched = if op == "=" || op == "<>" {
+                if rest.is_empty() {
+                    matches!(cell, Value::Empty) || matches!(cell, Value::Text(t) if t.is_empty())
+                } else if let Ok(n) = rest.parse::<f64>() {
+                    match cell {
+                        Value::Number(x) => *x == n,
+                        Value::Text(t) => t.trim().parse::<f64>().map(|x| x == n).unwrap_or(false),
+                        _ => false,
+                    }
+                } else if has_wildcard(rest) {
+                    matches!(cell, Value::Text(t) if wildcard_match(rest, t))
+                } else {
+                    match cell {
+                        Value::Text(t) => t.eq_ignore_ascii_case(rest),
+                        Value::Bool(b) => {
+                            rest.eq_ignore_ascii_case(if *b { "TRUE" } else { "FALSE" })
+                        }
+                        _ => false,
+                    }
+                }
+            } else {
+                let ord = if let Ok(n) = rest.parse::<f64>() {
+                    match cell {
+                        Value::Number(x) => x.partial_cmp(&n),
+                        Value::Text(t) => {
+                            t.trim().parse::<f64>().ok().and_then(|x| x.partial_cmp(&n))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    match cell {
+                        Value::Text(t) => Some(t.to_lowercase().cmp(&rest.to_lowercase())),
+                        _ => None,
+                    }
+                };
+                match (op, ord) {
+                    (">", Some(o)) => o == std::cmp::Ordering::Greater,
+                    (">=", Some(o)) => o != std::cmp::Ordering::Less,
+                    ("<", Some(o)) => o == std::cmp::Ordering::Less,
+                    ("<=", Some(o)) => o != std::cmp::Ordering::Greater,
+                    _ => false,
+                }
+            };
+            if op == "<>" {
+                !matched
+            } else {
+                matched
+            }
+        }
+    }
+}
+
+/// `SUMIF` / `SUMIFS` / `COUNTIF` / `COUNTIFS` / `AVERAGEIF` / `AVERAGEIFS`
+fn conditional(
+    name: &str,
+    vals: &[Value],
+    expanded: &mut u64,
+    limit: u64,
+) -> Result<Value, String> {
+    let (target, pairs): (Option<&Value>, Vec<(&Value, &Value)>) = match name {
+        "COUNTIF" => {
+            if vals.len() < 2 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            (None, vec![(&vals[0], &vals[1])])
+        }
+        "SUMIF" | "AVERAGEIF" => {
+            if vals.len() < 2 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let sum_range = vals.get(2).unwrap_or(&vals[0]);
+            (Some(sum_range), vec![(&vals[0], &vals[1])])
+        }
+        "COUNTIFS" => {
+            if vals.len() < 2 || vals.len() % 2 != 0 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            (None, vals.chunks(2).map(|c| (&c[0], &c[1])).collect())
+        }
+        _ => {
+            if vals.len() < 3 || (vals.len() - 1) % 2 != 0 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            (
+                Some(&vals[0]),
+                vals[1..].chunks(2).map(|c| (&c[0], &c[1])).collect(),
+            )
+        }
+    };
+    let cells: Vec<Vec<&Value>> = pairs.iter().map(|(r, _)| flatten_cells(r)).collect();
+    let target_cells = target.map(flatten_cells);
+    let total: u64 = cells.iter().map(|c| c.len() as u64).sum::<u64>()
+        + target_cells.as_ref().map(|c| c.len() as u64).unwrap_or(0);
+    charge(expanded, total, limit)?;
+    let mut n = cells.iter().map(|c| c.len()).min().unwrap_or(0);
+    if let Some(t) = &target_cells {
+        n = n.min(t.len());
+    }
+    let mut count = 0usize;
+    let mut sum = 0.0f64;
+    let mut nums = 0usize;
+    for i in 0..n {
+        let ok = pairs
+            .iter()
+            .enumerate()
+            .all(|(k, (_, crit))| criteria_match(cells[k][i], crit));
+        if !ok {
+            continue;
+        }
+        match &target_cells {
+            None => count += 1,
+            Some(t) => match t[i].scalar() {
+                Value::Error(e) => return Err(e.clone()),
+                Value::Number(x) => {
+                    sum += x;
+                    nums += 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    Ok(match name {
+        "COUNTIF" | "COUNTIFS" => Value::Number(count as f64),
+        "SUMIF" | "SUMIFS" => finite_number(sum)?,
+        _ => {
+            if nums == 0 {
+                Value::err("#DIV/0!")
+            } else {
+                finite_number(sum / nums as f64)?
+            }
+        }
+    })
+}
+
 /// `ABS` / `INT` / `SQRT` / `MOD` / `POWER` / `ROUND` / `ROUNDUP` / `ROUNDDOWN`
 fn numeric(name: &str, vals: &[Value]) -> Result<Value, String> {
     match name {
@@ -1525,6 +1943,53 @@ fn numeric(name: &str, vals: &[Value]) -> Result<Value, String> {
                 }
             }
         }
+        "TRUNC" => {
+            let x = first_arg(vals).to_number()?;
+            let d = if vals.len() >= 2 {
+                vals[1].to_number()? as i32
+            } else {
+                0
+            };
+            let f = 10f64.powi(d);
+            let t = (x.abs() * f).floor() / f * x.signum();
+            finite_number(t)
+        }
+        "SIGN" => {
+            let x = first_arg(vals).to_number()?;
+            Ok(Value::Number(if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }))
+        }
+        "EXP" => {
+            let x = first_arg(vals).to_number()?;
+            finite_number(x.exp())
+        }
+        "LN" | "LOG10" => {
+            let x = first_arg(vals).to_number()?;
+            if x <= 0.0 {
+                return Ok(Value::err("#NUM!"));
+            }
+            finite_number(if name == "LN" { x.ln() } else { x.log10() })
+        }
+        "LOG" => {
+            let x = first_arg(vals).to_number()?;
+            let base = if vals.len() >= 2 {
+                vals[1].to_number()?
+            } else {
+                10.0
+            };
+            if x <= 0.0 || base <= 0.0 {
+                return Ok(Value::err("#NUM!"));
+            }
+            if base == 1.0 {
+                return Ok(Value::err("#DIV/0!"));
+            }
+            finite_number(x.ln() / base.ln())
+        }
         _ => {
             if vals.len() < 2 {
                 return Ok(Value::err("#VALUE!"));
@@ -1556,10 +2021,544 @@ fn numeric(name: &str, vals: &[Value]) -> Result<Value, String> {
     }
 }
 
+/// 書式文字列をセクション（正;負;ゼロ;文字）に分割する。引用符内の `;` は無視。
+fn split_format_sections(fmt: &str) -> Vec<String> {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '"' => {
+                in_quote = !in_quote;
+                cur.push(c);
+                i += 1;
+            }
+            '\\' => {
+                cur.push(c);
+                if i + 1 < chars.len() {
+                    cur.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            ';' if !in_quote => {
+                out.push(cur);
+                cur = String::new();
+                i += 1;
+            }
+            _ => {
+                cur.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// 書式から引用符とエスケープを外す（リテラル部分の取り出し）。
+fn unquote(fmt: &str) -> String {
+    let mut out = String::new();
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                while let Some(x) = chars.next() {
+                    if x == '"' {
+                        break;
+                    }
+                    out.push(x);
+                }
+            }
+            '\\' => {
+                if let Some(x) = chars.next() {
+                    out.push(x);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// 書式が日付・時刻形式か（引用符内と `[...]` は除外して判定）。
+fn is_date_format(fmt: &str) -> bool {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut in_quote = false;
+    let mut has_ymdhs = false;
+    let mut has_m = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '"' => {
+                in_quote = !in_quote;
+                i += 1;
+            }
+            '\\' => i += 2,
+            '[' if !in_quote => {
+                i += 1;
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            _ if !in_quote => {
+                let l = c.to_ascii_lowercase();
+                if matches!(l, 'y' | 'd' | 'h' | 's') {
+                    has_ymdhs = true;
+                }
+                if l == 'm' {
+                    has_m = true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    has_ymdhs || (has_m && (fmt.contains('/') || fmt.contains('-') || fmt.contains(':')))
+}
+
+/// 日付・時刻の書式（yyyy/mm/dd, h:mm, mm/dd など）を適用する。
+fn format_date(serial: f64, fmt: &str) -> String {
+    let days = serial.floor() as i64;
+    let mut secs = ((serial - serial.floor()) * 86400.0).round() as i64;
+    let mut day = days.max(0);
+    if secs >= 86400 {
+        secs -= 86400;
+        day += 1;
+    }
+    let (y, mo, d) = serial_to_ymd(day);
+    let hh = secs / 3600;
+    let mi = (secs / 60) % 60;
+    let ss = secs % 60;
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut after_hour = false;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '"' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            '\\' => {
+                i += 1;
+                if i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            'y' | 'Y' => {
+                let mut n = 0;
+                while i < chars.len() && chars[i].to_ascii_lowercase() == 'y' {
+                    n += 1;
+                    i += 1;
+                }
+                if n <= 2 {
+                    out.push_str(&format!("{:02}", y.rem_euclid(100)));
+                } else {
+                    out.push_str(&format!("{:04}", y));
+                }
+                after_hour = false;
+            }
+            'm' | 'M' => {
+                let mut n = 0;
+                while i < chars.len() && chars[i].to_ascii_lowercase() == 'm' {
+                    n += 1;
+                    i += 1;
+                }
+                let next_is_s = i < chars.len() && chars[i].to_ascii_lowercase() == 's';
+                let minute = after_hour || next_is_s;
+                let v = if minute { mi } else { mo };
+                if n >= 2 {
+                    out.push_str(&format!("{:02}", v));
+                } else {
+                    out.push_str(&v.to_string());
+                }
+                after_hour = false;
+            }
+            'd' | 'D' => {
+                let mut n = 0;
+                while i < chars.len() && chars[i].to_ascii_lowercase() == 'd' {
+                    n += 1;
+                    i += 1;
+                }
+                if n >= 2 {
+                    out.push_str(&format!("{:02}", d));
+                } else {
+                    out.push_str(&d.to_string());
+                }
+                after_hour = false;
+            }
+            'h' | 'H' => {
+                let mut n = 0;
+                while i < chars.len() && chars[i].to_ascii_lowercase() == 'h' {
+                    n += 1;
+                    i += 1;
+                }
+                if n >= 2 {
+                    out.push_str(&format!("{:02}", hh));
+                } else {
+                    out.push_str(&hh.to_string());
+                }
+                after_hour = true;
+            }
+            's' | 'S' => {
+                let mut n = 0;
+                while i < chars.len() && chars[i].to_ascii_lowercase() == 's' {
+                    n += 1;
+                    i += 1;
+                }
+                if n >= 2 {
+                    out.push_str(&format!("{:02}", ss));
+                } else {
+                    out.push_str(&ss.to_string());
+                }
+                after_hour = false;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+                // ':' や '/' などの区切りでは「h の直後」状態を保つ（h:mm を分として扱う）。
+                if c.is_alphabetic() {
+                    after_hour = false;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn group_thousands(int_part: &str) -> String {
+    let mut out = String::new();
+    let len = int_part.len();
+    for (i, c) in int_part.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 数値の書式（`0`, `0.00`, `#,##0`, `0%`, `$#,##0.00` など）を適用する。
+fn format_number(value: f64, fmt: &str) -> String {
+    if fmt.trim().eq_ignore_ascii_case("general") {
+        return Value::Number(value).to_text();
+    }
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut in_quote = false;
+    let mut first: Option<usize> = None;
+    let mut last: Option<usize> = None;
+    let mut percent = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '"' => {
+                in_quote = !in_quote;
+                i += 1;
+            }
+            '\\' => i += 2,
+            '0' | '#' | '?' if !in_quote => {
+                if first.is_none() {
+                    first = Some(i);
+                }
+                last = Some(i);
+                i += 1;
+            }
+            '%' if !in_quote => {
+                percent = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let (Some(first), Some(last)) = (first, last) else {
+        return unquote(fmt);
+    };
+    let pattern: Vec<char> = chars[first..=last].to_vec();
+    let mut v = value.abs();
+    if percent {
+        v *= 100.0;
+    }
+    let dot = pattern.iter().position(|&c| c == '.');
+    let int_part: String = pattern[..dot.unwrap_or(pattern.len())].iter().collect();
+    let frac_part: String = dot
+        .map(|d| pattern[d + 1..].iter().collect())
+        .unwrap_or_default();
+    let grouping = int_part.contains(',');
+    let min_int = int_part.chars().filter(|&c| c == '0').count();
+    let decimals = frac_part.chars().filter(|&c| c == '0' || c == '#').count();
+    let trim_zeros = frac_part.contains('#') && !frac_part.contains('0');
+    let factor = 10f64.powi(decimals as i32);
+    let rounded = (v * factor + 0.5).floor() / factor;
+    let s = format!("{:.*}", decimals, rounded);
+    let (int_str, frac_str) = match s.split_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (s.clone(), String::new()),
+    };
+    let mut int_str = int_str;
+    while int_str.len() < min_int {
+        int_str.insert(0, '0');
+    }
+    if min_int == 0 && int_str == "0" && decimals > 0 {
+        int_str.clear();
+    }
+    if grouping && !int_str.is_empty() {
+        int_str = group_thousands(&int_str);
+    }
+    let mut frac_str = frac_str;
+    if trim_zeros {
+        while frac_str.ends_with('0') {
+            frac_str.pop();
+        }
+    }
+    let mut num = int_str;
+    if !frac_str.is_empty() {
+        num.push('.');
+        num.push_str(&frac_str);
+    }
+    let prefix = unquote(&chars[..first].iter().collect::<String>());
+    let suffix = unquote(&chars[last + 1..].iter().collect::<String>());
+    format!("{}{}{}", prefix, num, suffix)
+}
+
+/// `TEXT(value, format)`。数値・日付・文字列の書式に対応する。
+fn text_format(value: &Value, fmt: &str) -> Result<Value, String> {
+    let v = value.scalar();
+    if let Value::Error(e) = v {
+        return Ok(Value::err(e));
+    }
+    let sections = split_format_sections(fmt);
+    match v {
+        Value::Text(s) => {
+            let f = sections
+                .get(3)
+                .or_else(|| sections.first())
+                .cloned()
+                .unwrap_or_default();
+            if f.contains('@') {
+                Ok(Value::Text(f.replace('@', s)))
+            } else {
+                Ok(Value::Text(s.clone()))
+            }
+        }
+        _ => {
+            let n = v.to_number()?;
+            let (idx, mag, prepend_minus) = if n < 0.0 {
+                if sections.len() > 1 {
+                    (1, -n, false)
+                } else {
+                    (0, -n, true)
+                }
+            } else if n == 0.0 && sections.len() > 2 {
+                (2, 0.0, false)
+            } else {
+                (0, n.abs(), false)
+            };
+            let f = sections
+                .get(idx)
+                .or_else(|| sections.first())
+                .cloned()
+                .unwrap_or_default();
+            let body = if is_date_format(&f) {
+                format_date(mag, &f)
+            } else {
+                format_number(mag, &f)
+            };
+            Ok(Value::Text(if prepend_minus {
+                format!("-{}", body)
+            } else {
+                body
+            }))
+        }
+    }
+}
+
+/// `SEARCH` 用のワイルドカード検索（大文字小文字を無視、`*` `?` `~`）。
+fn search_wildcard(needle: &str, hay: &[char], start: usize) -> Option<usize> {
+    enum T {
+        AnySeq,
+        AnyOne,
+        Ch(char),
+    }
+    let p: Vec<char> = needle.to_lowercase().chars().collect();
+    let h: Vec<char> = hay
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    while i < p.len() {
+        match p[i] {
+            '~' if i + 1 < p.len() => {
+                toks.push(T::Ch(p[i + 1]));
+                i += 2;
+            }
+            '*' => {
+                toks.push(T::AnySeq);
+                i += 1;
+            }
+            '?' => {
+                toks.push(T::AnyOne);
+                i += 1;
+            }
+            c => {
+                toks.push(T::Ch(c));
+                i += 1;
+            }
+        }
+    }
+    for pos in start..=h.len() {
+        let sub = &h[pos..];
+        let mut dp = vec![false; sub.len() + 1];
+        dp[0] = true;
+        for tok in &toks {
+            let mut next = vec![false; sub.len() + 1];
+            match tok {
+                T::AnySeq => {
+                    let mut seen = false;
+                    for j in 0..=sub.len() {
+                        if dp[j] {
+                            seen = true;
+                        }
+                        next[j] = seen;
+                    }
+                }
+                T::AnyOne => {
+                    next[1..].copy_from_slice(&dp[..sub.len()]);
+                }
+                T::Ch(c) => {
+                    for j in 1..=sub.len() {
+                        next[j] = dp[j - 1] && sub[j - 1] == *c;
+                    }
+                }
+            }
+            dp = next;
+        }
+        if dp.iter().any(|&b| b) {
+            return Some(pos);
+        }
+    }
+    None
+}
+
 /// `LEN` / `TRIM` / `UPPER` / `LOWER` / `VALUE` / `LEFT` / `RIGHT` / `MID` /
 /// `CONCATENATE` / `SUBSTITUTE` / `REPLACE`
 fn text(name: &str, vals: &[Value]) -> Result<Value, String> {
     match name {
+        "TEXT" => {
+            if vals.len() < 2 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let fmt = vals[1].to_text();
+            text_format(&vals[0], &fmt)
+        }
+        "CONCAT" => {
+            let mut out = String::new();
+            for v in vals {
+                match v {
+                    Value::Range(rows) => {
+                        for r in rows {
+                            for c in r {
+                                out.push_str(&c.to_text());
+                            }
+                        }
+                    }
+                    other => out.push_str(&other.to_text()),
+                }
+            }
+            Ok(Value::Text(out))
+        }
+        "TEXTJOIN" => {
+            if vals.len() < 3 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let delim = vals[0].to_text();
+            let ignore_empty = vals[1].to_bool()?;
+            let mut parts: Vec<String> = Vec::new();
+            for v in &vals[2..] {
+                let mut push = |c: &Value| {
+                    let t = c.to_text();
+                    if !(ignore_empty && t.is_empty()) {
+                        parts.push(t);
+                    }
+                };
+                match v {
+                    Value::Range(rows) => {
+                        for r in rows {
+                            for c in r {
+                                push(c);
+                            }
+                        }
+                    }
+                    other => push(other),
+                }
+            }
+            Ok(Value::Text(parts.join(&delim)))
+        }
+        "FIND" | "SEARCH" => {
+            if vals.len() < 2 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let needle = vals[0].to_text();
+            let hay = vals[1].to_text();
+            let start_f = if vals.len() >= 3 {
+                vals[2].to_number()?
+            } else {
+                1.0
+            };
+            if !start_f.is_finite() || start_f < 1.0 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let hay_chars: Vec<char> = hay.chars().collect();
+            let start = (start_f as usize).saturating_sub(1);
+            if start > hay_chars.len() {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let pos = if name == "FIND" {
+                // 大文字小文字を区別して部分一致を探す
+                let n_chars: Vec<char> = needle.chars().collect();
+                if n_chars.is_empty() {
+                    Some(start)
+                } else {
+                    let mut found = None;
+                    let mut i = start;
+                    while i + n_chars.len() <= hay_chars.len() {
+                        if hay_chars[i..i + n_chars.len()] == n_chars[..] {
+                            found = Some(i);
+                            break;
+                        }
+                        i += 1;
+                    }
+                    found
+                }
+            } else {
+                // SEARCH: 大文字小文字を無視し、ワイルドカード（* ? ~）を使える
+                search_wildcard(&needle, &hay_chars, start)
+            };
+            match pos {
+                Some(i) => Ok(Value::Number((i + 1) as f64)),
+                None => Ok(Value::err("#VALUE!")),
+            }
+        }
+        "EXACT" => {
+            if vals.len() < 2 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            Ok(Value::Bool(vals[0].to_text() == vals[1].to_text()))
+        }
         "CONCATENATE" => Ok(Value::Text(vals.iter().map(|v| v.to_text()).collect())),
         "LEN" | "TRIM" | "UPPER" | "LOWER" | "VALUE" => {
             let s = first_arg(vals).to_text();
@@ -1849,7 +2848,7 @@ fn lookup(
                 None => Ok(Value::err("#N/A")),
             }
         }
-        _ => {
+        "VLOOKUP" => {
             // VLOOKUP
             if vals.len() < 4 {
                 return Ok(Value::err("#VALUE!"));
@@ -1886,12 +2885,143 @@ fn lookup(
             }
             Ok(found.unwrap_or_else(|| Value::err("#N/A")))
         }
+        _ => {
+            // HLOOKUP: 先頭行を検索し、row_index 行目の同じ列を返す
+            if vals.len() < 4 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let lookup = vals[0].to_scalar();
+            if let Value::Error(e) = &lookup {
+                return Ok(Value::err(e));
+            }
+            let table = match &vals[1] {
+                Value::Range(rows) => rows,
+                Value::Error(e) => return Ok(Value::err(e)),
+                _ => return Ok(Value::err("#VALUE!")),
+            };
+            let row_index = vals[2].to_number()? as usize;
+            let approx = vals[3].to_bool()?;
+            if row_index == 0 || row_index > table.len() {
+                return Ok(Value::err("#REF!"));
+            }
+            let header = match table.first() {
+                Some(h) => h,
+                None => return Ok(Value::err("#N/A")),
+            };
+            let wildcard = !approx && matches!(&lookup, Value::Text(t) if has_wildcard(t));
+            let mut found: Option<Value> = None;
+            for (c, cell) in header.iter().enumerate() {
+                if cell.is_error() {
+                    continue;
+                }
+                if lookup_matches(&lookup, cell, wildcard) {
+                    found = table[row_index - 1].get(c).cloned();
+                    break;
+                }
+                if approx && compare_values(cell, &lookup) < 0 {
+                    found = table[row_index - 1].get(c).cloned();
+                }
+            }
+            Ok(found.unwrap_or_else(|| Value::err("#N/A")))
+        }
     }
 }
 
 /// `DATE` / `YEAR` / `MONTH` / `DAY`
+/// 現在の Excel シリアル値。wasm32-unknown-unknown には時計がないため `None`。
+fn now_serial() -> Option<f64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let d = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let secs = d.as_secs() as f64 + d.subsec_nanos() as f64 / 1e9;
+        // 1970-01-01 は Excel シリアル 25569。
+        Some(secs / 86400.0 + 25569.0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// シリアル値の時刻部分を (時, 分, 秒) にする。
+fn time_parts(serial: f64) -> Option<(i64, i64, i64)> {
+    if !serial.is_finite() || serial < 0.0 {
+        return None;
+    }
+    let mut secs = ((serial - serial.floor()) * 86400.0).round() as i64;
+    secs %= 86400;
+    Some((secs / 3600, (secs / 60) % 60, secs % 60))
+}
+
+/// `WEEKDAY(serial, type)`。1=日〜土、2/11=月〜日、3=月=0 など。
+fn weekday(serial: i64, ty: i64) -> Option<i64> {
+    let (y, m, d) = serial_to_ymd(serial);
+    // days_from_civil は 1970-01-01（木曜）からの日数。
+    let z = days_from_civil(y, m, d);
+    let monday0 = (z + 3).rem_euclid(7); // 0=月 .. 6=日
+    match ty {
+        1 | 17 => Some(((monday0 + 1) % 7) + 1),
+        2 | 11 => Some(monday0 + 1),
+        3 => Some(monday0),
+        12..=16 => Some((monday0 - (ty - 11)).rem_euclid(7) + 1),
+        _ => None,
+    }
+}
+
 fn date(name: &str, vals: &[Value]) -> Result<Value, String> {
     match name {
+        "TODAY" | "NOW" => match now_serial() {
+            Some(serial) => Ok(Value::Number(if name == "TODAY" {
+                serial.floor()
+            } else {
+                serial
+            })),
+            None => Ok(Value::err("#VALUE!")),
+        },
+        "TIME" => {
+            if vals.len() < 3 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let h = vals[0].to_number()?;
+            let m = vals[1].to_number()?;
+            let s = vals[2].to_number()?;
+            if !h.is_finite() || !m.is_finite() || !s.is_finite() || h < 0.0 || m < 0.0 || s < 0.0 {
+                return Ok(Value::err("#NUM!"));
+            }
+            let total = (h.trunc() * 3600.0 + m.trunc() * 60.0 + s.trunc()) % 86400.0;
+            Ok(Value::Number(total / 86400.0))
+        }
+        "HOUR" | "MINUTE" | "SECOND" => {
+            let serial = first_arg(vals).to_number()?;
+            match time_parts(serial) {
+                Some((h, m, s)) => Ok(Value::Number(match name {
+                    "HOUR" => h,
+                    "MINUTE" => m,
+                    _ => s,
+                } as f64)),
+                None => Ok(Value::err("#NUM!")),
+            }
+        }
+        "WEEKDAY" => {
+            let serial_f = first_arg(vals).to_number()?;
+            let ty_f = if vals.len() >= 2 {
+                vals[1].to_number()?
+            } else {
+                1.0
+            };
+            if !serial_f.is_finite()
+                || serial_f < 0.0
+                || serial_f.floor() > 2_958_465.0
+                || !ty_f.is_finite()
+            {
+                return Ok(Value::err("#NUM!"));
+            }
+            match weekday(serial_f.floor() as i64, ty_f.trunc() as i64) {
+                Some(w) => Ok(Value::Number(w as f64)),
+                None => Ok(Value::err("#NUM!")),
+            }
+        }
         "DATE" => {
             if vals.len() < 3 {
                 return Ok(Value::err("#VALUE!"));
@@ -2874,6 +4004,108 @@ mod tests {
         let over = format!("SUM({})", vec!["1"; 2048].join(","));
         let err = lex(&over).unwrap_err();
         assert!(err.contains("limit"), "{}", err);
+    }
+
+    #[test]
+    fn text_function_formats_numbers_dates_and_text() {
+        assert_eq!(eval("=TEXT(1234.5,\"#,##0.00\")"), "1,234.50");
+        assert_eq!(eval("=TEXT(2,\"00\")"), "02");
+        assert_eq!(eval("=TEXT(0.5,\"0%\")"), "50%");
+        assert_eq!(eval("=TEXT(45306,\"yyyy/mm/dd\")"), "2024/01/15");
+        assert_eq!(eval("=TEXT(0.5,\"h:mm\")"), "12:00");
+        assert_eq!(eval("=TEXT(-1234.5,\"#,##0.00;(#,##0.00)\")"), "(1,234.50)");
+        assert_eq!(eval("=TEXT(\"abc\",\"@!\")"), "abc!");
+        assert_eq!(eval("=TEXT(1234.5,\"$#,##0.00\")"), "$1,234.50");
+    }
+
+    #[test]
+    fn conditional_aggregates() {
+        assert_eq!(eval("=SUMIF(A1:A3,\">1\")"), "5");
+        assert_eq!(eval("=COUNTIF(B1:B2,\"*o*\")"), "2");
+        assert_eq!(eval("=SUMIFS(A1:A3,A1:A3,\">1\",B1:B3,\"<>World\")"), "3");
+        assert_eq!(eval("=AVERAGEIF(A1:A3,\">1\")"), "2.5");
+        assert_eq!(eval("=COUNTIFS(A1:A3,\">=2\",B1:B3,\"<>World\")"), "1");
+        assert_eq!(eval("=AVERAGEIFS(A1:A3,A1:A3,\">=2\")"), "2.5");
+    }
+
+    #[test]
+    fn logical_and_choice_functions() {
+        assert_eq!(eval("=IFNA(NA(),5)"), "5");
+        assert_eq!(eval("=IFNA(1/0,5)"), "#DIV/0!");
+        assert_eq!(eval("=IFS(A1>5,\"big\",A1>0,\"small\")"), "small");
+        assert_eq!(eval("=IFS(A1<0,\"neg\")"), "#N/A");
+        assert_eq!(eval("=SWITCH(2,1,\"one\",2,\"two\",\"other\")"), "two");
+        assert_eq!(eval("=SWITCH(9,1,\"one\",2,\"two\",\"other\")"), "other");
+        assert_eq!(eval("=CHOOSE(2,\"a\",\"b\",\"c\")"), "b");
+        assert_eq!(eval("=CHOOSE(9,\"a\")"), "#VALUE!");
+    }
+
+    #[test]
+    fn date_and_time_functions() {
+        assert_eq!(eval("=TIME(12,30,0)"), "0.5208333333333334");
+        assert_eq!(eval("=HOUR(0.5)"), "12");
+        assert_eq!(eval("=MINUTE(0.5208333333333334)"), "30");
+        assert_eq!(eval("=SECOND(0.5000115740740741)"), "1");
+        assert_eq!(eval("=WEEKDAY(DATE(2024,1,15))"), "2");
+        assert_eq!(eval("=WEEKDAY(DATE(2024,1,15),2)"), "1");
+        assert_eq!(eval("=WEEKDAY(DATE(2024,1,15),3)"), "0");
+        assert_eq!(eval("=TIME(-1,0,0)"), "#NUM!");
+        // TODAY は 1970 年以降のシリアル値を返す
+        assert!(eval("=TODAY()").parse::<f64>().unwrap() > 25569.0);
+    }
+
+    #[test]
+    fn text_search_and_concat_functions() {
+        assert_eq!(eval("=CONCAT(\"a\",\"b\",1)"), "ab1");
+        assert_eq!(eval("=CONCAT(A1:A3)"), "123");
+        assert_eq!(eval("=TEXTJOIN(\"-\",TRUE,\"a\",\"\",\"b\")"), "a-b");
+        assert_eq!(eval("=TEXTJOIN(\"-\",FALSE,\"a\",\"\",\"b\")"), "a--b");
+        assert_eq!(eval("=FIND(\"l\",B1)"), "3");
+        assert_eq!(eval("=FIND(\"L\",B1)"), "#VALUE!");
+        assert_eq!(eval("=SEARCH(\"w*\",B2)"), "1");
+        assert_eq!(eval("=SEARCH(\"rl\",B2)"), "3");
+        assert_eq!(eval("=SEARCH(\"o?\",B2)"), "2");
+        assert_eq!(eval("=SEARCH(\"*rl\",B2)"), "1");
+        assert_eq!(eval("=EXACT(\"a\",\"A\")"), "FALSE");
+        assert_eq!(eval("=EXACT(\"a\",\"a\")"), "TRUE");
+    }
+
+    #[test]
+    fn lookup_and_reference_functions() {
+        assert_eq!(eval("=HLOOKUP(1,A1:B3,2,FALSE)"), "2");
+        assert_eq!(eval("=ROW(A5)"), "5");
+        assert_eq!(eval("=COLUMN(C1)"), "3");
+        // ROW()/COLUMN() は数式セルの位置（アンカー）を返す
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.anchor = Some((4, 2)); // C5
+        let ast = Parser::new(lex("ROW()").unwrap()).parse().unwrap();
+        assert_eq!(book.eval_node(&ast, "data").unwrap().to_display(), "5");
+        let ast = Parser::new(lex("COLUMN()").unwrap()).parse().unwrap();
+        assert_eq!(book.eval_node(&ast, "data").unwrap().to_display(), "3");
+    }
+
+    #[test]
+    fn statistics_and_math_functions() {
+        assert_eq!(eval("=MEDIAN(A1:A3)"), "2");
+        assert_eq!(eval("=STDEV(A1:A3)"), "1");
+        assert_eq!(eval("=VAR.P(A1:A3)"), "0.6666666666666666");
+        assert_eq!(eval("=PRODUCT(A1:A3)"), "6");
+        assert_eq!(eval("=SUMPRODUCT(A1:A3,A1:A3)"), "14");
+        assert_eq!(eval("=COUNTBLANK(A1:B3)"), "1");
+        assert_eq!(eval("=TRUNC(1.9)"), "1");
+        assert_eq!(eval("=TRUNC(-1.9)"), "-1");
+        assert_eq!(eval("=SIGN(-3)"), "-1");
+        assert_eq!(eval("=EXP(0)"), "1");
+        assert_eq!(eval("=LN(1)"), "0");
+        assert_eq!(eval("=LN(0)"), "#NUM!");
+        assert_eq!(eval("=LOG(8,2)"), "3");
+        assert_eq!(eval("=LOG10(100)"), "2");
+        assert_eq!(eval("=STDEV(1)"), "#DIV/0!");
     }
 
     #[test]
