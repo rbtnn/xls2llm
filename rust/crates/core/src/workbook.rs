@@ -298,29 +298,6 @@ fn xlsb_scan_values_extent<RS: std::io::Read + std::io::Seek>(
     }
 }
 
-/// xlsb の数式セルの終端だけを走査する（共有数式の参照セルも位置が返る）。
-fn xlsb_scan_formulas_extent<RS: std::io::Read + std::io::Seek>(
-    x: &mut calamine::Xlsb<RS>,
-    name: &str,
-    base: u64,
-    limit: u64,
-    end: &mut Option<(u32, u32)>,
-) -> Result<bool, Error> {
-    let mut reader = match x.worksheet_cells_reader(name) {
-        Ok(r) => r,
-        Err(_) => return Ok(false),
-    };
-    loop {
-        match reader.next_formula() {
-            Ok(Some(cell)) => {
-                check_streamed_end(end, cell.get_position(), name, base, limit)?;
-            }
-            Ok(None) => return Ok(true),
-            Err(_) => return Ok(false),
-        }
-    }
-}
-
 fn xlsb_read_values<RS: std::io::Read + std::io::Seek>(
     x: &mut calamine::Xlsb<RS>,
     name: &str,
@@ -357,15 +334,8 @@ fn xlsb_read_formulas<RS: std::io::Read + std::io::Seek>(
     name: &str,
 ) -> Option<Vec<calamine::Cell<String>>> {
     let mut reader = x.worksheet_cells_reader(name).ok()?;
-    match reader.formulas() {
-        Ok(cells) => Some(
-            cells
-                .into_iter()
-                .filter(|c| !c.get_value().trim().is_empty())
-                .collect(),
-        ),
-        Err(_) => None,
-    }
+    // calamine の `worksheet_formula` と同じく、`formulas()` の結果をそのまま使う。
+    reader.formulas().ok()
 }
 
 /// xlsx / xlsb のシートをストリーミングで読み、密な `Range` を自分で作る。
@@ -443,6 +413,8 @@ fn read_sheet_streaming<RS: std::io::Read + std::io::Seek>(
             Ok(StreamResult::Sheet(build(values, formulas)?))
         }
         Sheets::Xlsb(x) => {
+            // 値の走査で予算を判定する（数式セルも非 Empty のキャッシュ値として
+            // 現れるため、ここで数式セルの位置も含まれる）。通過後に数式を解決する。
             let mut end: Option<(u32, u32)> = None;
             if !xlsb_scan_values_extent(x, name, base, limit, &mut end)? {
                 return Ok(StreamResult::ReadError(format!(
@@ -450,7 +422,13 @@ fn read_sheet_streaming<RS: std::io::Read + std::io::Seek>(
                     name
                 )));
             }
-            let formulas_ok = xlsb_scan_formulas_extent(x, name, base, limit, &mut end)?;
+            let formulas = xlsb_read_formulas(x, name);
+            // 数式の終端が値の範囲を超えていないか最終確認する（和集合の予算）。
+            if let Some(cells) = &formulas {
+                for cell in cells {
+                    check_streamed_end(&mut end, cell.get_position(), name, base, limit)?;
+                }
+            }
             let values = match xlsb_read_values(x, name) {
                 Some(v) => v,
                 None => {
@@ -459,11 +437,6 @@ fn read_sheet_streaming<RS: std::io::Read + std::io::Seek>(
                         name
                     )))
                 }
-            };
-            let formulas = if formulas_ok {
-                xlsb_read_formulas(x, name)
-            } else {
-                None
             };
             Ok(StreamResult::Sheet(build(values, formulas)?))
         }
@@ -693,6 +666,84 @@ mod tests {
             Ok(_) => panic!("expected TooLarge"),
         };
         assert!(matches!(err, Error::TooLarge(_)));
+    }
+
+    #[test]
+    fn chartsheet_is_treated_as_empty_sheet() {
+        let bytes = std::fs::read(fixture("chartsheet.xlsx")).unwrap();
+        let data = crate::workbook::load_workbook(&bytes, None, true, Some(100)).unwrap();
+        assert_eq!(data.sheets.len(), 2);
+        let chart = data.sheets.iter().find(|s| s.name == "Chart1").unwrap();
+        assert_eq!(chart.kind, "ChartSheet");
+        assert!(
+            chart.content.is_some(),
+            "chartsheet must not be a read error"
+        );
+        assert!(chart.read_error.is_none());
+        let json = crate::parse_workbook_json(&bytes).unwrap();
+        assert!(json.contains("Sheet `Chart1` is empty"), "{}", json);
+        assert!(!json.contains("could not be read"), "{}", json);
+    }
+
+    #[test]
+    fn xlsb_streamed_budget_boundary() {
+        let bytes = std::fs::read(fixture("eval.xlsb")).unwrap();
+        // "Named Ranges" シートの値と数式の和集合のセル数（上限ちょうど／1 不足）。
+        let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(&bytes[..])).unwrap();
+        let range = wb.worksheet_range("Named Ranges").unwrap();
+        let formulas = wb.worksheet_formula("Named Ranges").unwrap();
+        let bounds = union_bounds(&range, Some(&formulas)).unwrap();
+        let cells = (bounds.1 .0 as u64 + 1) * (bounds.1 .1 as u64 + 1);
+        let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(&bytes[..])).unwrap();
+        assert!(matches!(
+            read_sheet_streaming(&mut wb, "Named Ranges", 0, cells).unwrap(),
+            StreamResult::Sheet(_)
+        ));
+        let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(&bytes[..])).unwrap();
+        let err = match read_sheet_streaming(&mut wb, "Named Ranges", 0, cells - 1) {
+            Err(e) => e,
+            Ok(_) => panic!("expected TooLarge"),
+        };
+        assert!(matches!(err, Error::TooLarge(_)));
+    }
+
+    #[test]
+    fn xlsb_formula_cells_are_within_value_cell_positions() {
+        // XLSB は値の走査（非 Empty セル）で数式セルの位置も拾えることを固定する。
+        use calamine::DataRef;
+        let bytes = std::fs::read(fixture("eval.xlsb")).unwrap();
+        let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(&bytes[..])).unwrap();
+        let formula_cells: Vec<(u32, u32)> = match &mut wb {
+            calamine::Sheets::Xlsb(x) => {
+                let mut reader = x.worksheet_cells_reader("Named Ranges").unwrap();
+                let cells = reader.formulas().unwrap();
+                cells.iter().map(|c| c.get_position()).collect()
+            }
+            _ => panic!("expected xlsb"),
+        };
+        let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(&bytes[..])).unwrap();
+        let mut value_positions: Vec<(u32, u32)> = Vec::new();
+        if let calamine::Sheets::Xlsb(x) = &mut wb {
+            let mut reader = x.worksheet_cells_reader("Named Ranges").unwrap();
+            loop {
+                match reader.next_cell() {
+                    Ok(Some(cell)) => {
+                        if !matches!(cell.get_value(), DataRef::Empty) {
+                            value_positions.push(cell.get_position());
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => panic!("{}", e),
+                }
+            }
+        }
+        for pos in &formula_cells {
+            assert!(
+                value_positions.contains(pos),
+                "formula cell {:?} missing from value scan",
+                pos
+            );
+        }
     }
 
     #[test]
