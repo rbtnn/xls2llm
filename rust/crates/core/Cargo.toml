@@ -7,6 +7,7 @@ edition = "2021"
 calamine = "0.41"
 cfb = "0.17"
 miniz_oxide = "0.9"
+zmij = "1"
 encoding_rs = "0.8"
 codepage = "0.1"
 

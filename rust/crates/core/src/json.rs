@@ -1,10 +1,9 @@
 //! 最小の JSON エンコーダ。
 //!
 //! serde_json の代わりに使う。出力は serde_json の既定と同じ形式に合わせる：
-//! オブジェクトのキーは辞書順に並べ、区切りに空白を入れず、f64 は最短の
-//! 往復表現（10 進表記は指数 -5..=15、それ以外は `1.5e+20` 形式）で書く。
-//! 最短表現が同点になるごく一部の値では最終桁が 1 ずれることがあるが、
-//! どちらも同じ f64 に読み戻せる。
+//! オブジェクトのキーは辞書順に並べ、区切りに空白を入れず、f64 は
+//! serde_json と同じ `zmij` で書く（10 進表記は指数 -5..=15、それ以外は
+//! `1.5e+20` 形式）。
 
 pub enum Json {
     Null,
@@ -129,73 +128,14 @@ fn write_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// f64 を serde_json（ryu）と同じ配置で書く。非有限値は `null`。
+/// f64 を serde_json と同じ表記で書く。非有限値は `null`。
 pub fn write_f64(out: &mut String, v: f64) {
     if !v.is_finite() {
         out.push_str("null");
         return;
     }
-    if v == 0.0 {
-        out.push_str(if v.is_sign_negative() { "-0.0" } else { "0.0" });
-        return;
-    }
-    if v.is_sign_negative() {
-        out.push('-');
-    }
-    // Rust の Debug 表記は最短の往復表現を返す（例: "1.5e-7", "100.0"）。
-    let repr = format!("{:?}", v.abs());
-    let (mantissa, exp_part) = match repr.split_once('e') {
-        Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
-        None => (repr.as_str(), 0),
-    };
-    let dot = mantissa
-        .find('.')
-        .map(|p| p as i32)
-        .unwrap_or(mantissa.len() as i32);
-    let mut digits: Vec<u8> = mantissa.bytes().filter(|b| *b != b'.').collect();
-    let mut exp = exp_part + dot - 1;
-    let mut start = 0;
-    while start + 1 < digits.len() && digits[start] == b'0' {
-        start += 1;
-        exp -= 1;
-    }
-    digits.drain(..start);
-    while digits.len() > 1 && digits[digits.len() - 1] == b'0' {
-        digits.pop();
-    }
-    let digits: String = digits.iter().map(|b| *b as char).collect();
-
-    if (-5..16).contains(&exp) {
-        if exp >= 0 {
-            let int_len = (exp + 1) as usize;
-            if digits.len() <= int_len {
-                out.push_str(&digits);
-                for _ in 0..(int_len - digits.len()) {
-                    out.push('0');
-                }
-                out.push_str(".0");
-            } else {
-                out.push_str(&digits[..int_len]);
-                out.push('.');
-                out.push_str(&digits[int_len..]);
-            }
-        } else {
-            out.push_str("0.");
-            for _ in 0..(-exp - 1) {
-                out.push('0');
-            }
-            out.push_str(&digits);
-        }
-    } else {
-        out.push_str(&digits[..1]);
-        if digits.len() > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        out.push('e');
-        out.push(if exp < 0 { '-' } else { '+' });
-        out.push_str(&exp.abs().to_string());
-    }
+    let mut buf = zmij::Buffer::new();
+    out.push_str(buf.format_finite(v));
 }
 
 #[cfg(test)]
@@ -223,6 +163,21 @@ mod tests {
         assert_eq!(f(f64::MAX), "1.7976931348623157e+308");
         assert_eq!(f(f64::NAN), "null");
         assert_eq!(f(f64::INFINITY), "null");
+    }
+
+    #[test]
+    fn matches_serde_json_for_many_values() {
+        let mut state = 0x1234_5678u64;
+        for _ in 0..100_000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let v = f64::from_bits(state);
+            if !v.is_finite() {
+                continue;
+            }
+            assert_eq!(f(v), serde_json::to_string(&v).unwrap(), "value {v:?}");
+        }
     }
 
     #[test]

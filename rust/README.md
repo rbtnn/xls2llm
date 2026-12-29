@@ -79,6 +79,6 @@ const markdown = core.renderMarkdown(bytes);
 - 読み取り専用です。VBA の書き戻しはしません。
 - VBA の `dir` ストリームからコードページ、プロジェクト名、モジュールの標準/その他の種別・オフセット・read-only/private を取得します。VBA プロジェクトの保護パスワードは読み取りには不要です。`ThisWorkbook` とシートの完全な対応、フォーム、保護状態の解析・署名検証は未対応です。
 - `calamine` は crates.io の 0.41 をそのまま使用します（ベンダリング・ローカルパッチなし）。
-- JSON 出力は `crates/core/src/json.rs` の自前エンコーダで行います（実行時の依存に `serde_json` は含めず、テストのみ dev-dependency として使用）。
+- JSON 出力は `crates/core/src/json.rs` の自前エンコーダで行います（実行時の依存に `serde_json` は含めず、テストのみ dev-dependency として使用）。f64 の表記は serde_json と同じ `zmij` を使います。
 - `.xls` のフォームコントロールはオブジェクト種別・連番・選択状態を出力します。ラベル文字列の汎用取得は未実装です。
 - `numFmt` による表示文字列、コメント、結合セル、テーブル、入力規則、図形、ピボット、グラフは未実装です。
