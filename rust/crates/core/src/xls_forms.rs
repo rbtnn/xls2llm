@@ -17,36 +17,45 @@ fn read_stream(stream: &mut impl Read) -> Result<Vec<u8>, String> {
 }
 
 /// `paths` を順に試して最初に見つかったストリームを読む。
-///
-/// 見つからない場合はツリー全体から同じファイル名のストリームを探す。
-/// `.xls` の VBA プロジェクトは `/_VBA_PROJECT_CUR/VBA/dir` のように階層が
-/// 異なることがあるため（`VBA` ストレージ配下を優先する）。
 pub(crate) fn cfb_stream(cfb: &mut CfbFile<'_>, paths: &[&str]) -> Result<Vec<u8>, String> {
     for path in paths {
         if let Ok(mut stream) = cfb.open_stream(path) {
             return read_stream(&mut stream);
         }
     }
-    let wanted: Vec<&str> = paths.iter().filter_map(|p| p.rsplit('/').next()).collect();
+    Err(format!("CFB: stream not found: {}", paths.join(" | ")))
+}
+
+/// VBA プロジェクトの `dir` ストリームを読む。
+///
+/// `.xls` の VBA プロジェクトは `/_VBA_PROJECT_CUR/VBA/dir` のように階層が
+/// 異なることがあるため、既知のパスの後は `VBA` ストレージ配下の `dir` だけを
+/// ツリー全体から探す（無関係な `dir` を拾わない）。
+pub(crate) fn cfb_vba_dir(cfb: &mut CfbFile<'_>) -> Result<Vec<u8>, String> {
+    let known = ["/VBA/dir", "/_VBA_PROJECT_CUR/VBA/dir", "/dir"];
+    if let Ok(data) = cfb_stream(cfb, &known) {
+        return Ok(data);
+    }
     let mut candidates: Vec<std::path::PathBuf> = cfb
         .walk()
-        .filter(|e| e.is_stream() && wanted.iter().any(|w| e.name().eq_ignore_ascii_case(w)))
+        .filter(|e| {
+            e.is_stream()
+                && e.name().eq_ignore_ascii_case("dir")
+                && e.path()
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case("VBA"))
+                    .unwrap_or(false)
+        })
         .map(|e| e.path().to_path_buf())
         .collect();
-    candidates.sort_by_key(|p| {
-        let in_vba = p
-            .parent()
-            .and_then(|d| d.file_name())
-            .map(|n| n.to_string_lossy().eq_ignore_ascii_case("VBA"))
-            .unwrap_or(false);
-        !in_vba
-    });
+    candidates.sort();
     for path in candidates {
         if let Ok(mut stream) = cfb.open_stream(&path) {
             return read_stream(&mut stream);
         }
     }
-    Err(format!("CFB: stream not found: {}", paths.join(" | ")))
+    Err(format!("CFB: stream not found: {}", known.join(" | ")))
 }
 
 #[derive(Debug, Clone)]

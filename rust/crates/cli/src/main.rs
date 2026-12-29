@@ -176,7 +176,7 @@ fn usage() {
         DEFAULT_MAX_COLS
     );
     eprintln!("  --no-vba              omit the VBA section");
-    eprintln!("  --no-formulas         omit formulas (show cached values only)");
+    eprintln!("  --no-formulas         omit formulas (show cached values only; formula-only cells still define the grid range)");
     eprintln!("  -V, --version         show version");
     eprintln!("  -h, --help            show this help");
 }

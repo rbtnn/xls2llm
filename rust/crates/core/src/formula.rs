@@ -141,10 +141,10 @@ fn take_children(node: &mut Node, out: &mut Vec<Node>) {
             out.push(std::mem::replace(&mut **left, Node::Lit(Value::Empty)));
             out.push(std::mem::replace(&mut **right, Node::Lit(Value::Empty)));
         }
-        Node::Call(_, args) => out.extend(args.drain(..)),
+        Node::Call(_, args) => out.append(args),
         Node::Array(rows) => {
             for row in rows {
-                out.extend(row.drain(..));
+                out.append(row);
             }
         }
         _ => {}

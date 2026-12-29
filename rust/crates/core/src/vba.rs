@@ -1,4 +1,4 @@
-use crate::xls_forms::{cfb_open, cfb_stream};
+use crate::xls_forms::{cfb_open, cfb_vba_dir};
 
 #[derive(Debug, Clone)]
 pub struct VbaModuleMeta {
@@ -281,7 +281,7 @@ fn parse_dir(raw: &[u8]) -> Result<VbaProjectMeta, String> {
 
 fn project_from_cfb(data: &[u8]) -> Result<VbaProjectMeta, String> {
     let mut cfb = cfb_open(data)?;
-    let dir_compressed = cfb_stream(&mut cfb, &["/VBA/dir", "/_VBA_PROJECT_CUR/VBA/dir", "/dir"])?;
+    let dir_compressed = cfb_vba_dir(&mut cfb)?;
     let dir_raw = decompress(&dir_compressed)?;
     parse_dir(&dir_raw)
 }

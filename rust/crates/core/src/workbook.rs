@@ -90,10 +90,14 @@ pub(crate) struct WorkbookData {
 ///
 /// 数式は `--no-formulas` でも表示範囲の計算に使うため常に読む（数式だけの
 /// セルも従来どおりグリッドの範囲に含める）。
+///
+/// `max_cells` を指定すると、A1 から各シートの使用範囲までを矩形展開した
+/// セル数の合計（JSON の `rows` の大きさ）が上限を超えた時点でエラーにする。
 pub(crate) fn load_workbook(
     bytes: &[u8],
     selected: Option<&str>,
     include_vba: bool,
+    max_cells: Option<u64>,
 ) -> Result<WorkbookData, Error> {
     let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))?;
     let sheets_meta: Vec<(String, SheetType, SheetVisible)> = wb
@@ -176,6 +180,7 @@ pub(crate) fn load_workbook(
     };
 
     let mut sheets: Vec<SheetData> = Vec::new();
+    let mut expanded_cells: u64 = 0;
     for name in names {
         let (kind, visibility) = sheets_meta
             .iter()
@@ -197,6 +202,17 @@ pub(crate) fn load_workbook(
         };
         let formulas = wb.worksheet_formula(&name).ok();
         let bounds = union_bounds(&range, formulas.as_ref());
+        if let (Some(limit), Some((_, end))) = (max_cells, bounds) {
+            // JSON は A1 から使用範囲までを矩形で展開する。
+            let cells = (end.0 as u64 + 1).saturating_mul(end.1 as u64 + 1);
+            expanded_cells = expanded_cells.saturating_add(cells);
+            if expanded_cells > limit {
+                return Err(Error::TooLarge(format!(
+                    "sheet `{}` expands to {} cells (limit {})",
+                    name, expanded_cells, limit
+                )));
+            }
+        }
         sheets.push(SheetData {
             name,
             kind,

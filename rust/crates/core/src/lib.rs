@@ -45,7 +45,7 @@ impl Default for Options {
 }
 
 pub fn render_workbook(bytes: &[u8], file_name: &str, opts: &Options) -> Result<String, Error> {
-    let data = load_workbook(bytes, opts.sheet.as_deref(), opts.include_vba)?;
+    let data = load_workbook(bytes, opts.sheet.as_deref(), opts.include_vba, None)?;
     let file_name = if file_name.is_empty() {
         "workbook"
     } else {
@@ -595,7 +595,7 @@ pub fn form_control_json(c: &xls_forms::XlsFormControl) -> Json {
 /// `rows` contains values only (null for empty cells), matching a 2-D
 /// worksheet view. Formulas and form controls are exposed separately.
 pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Error> {
-    let data = load_workbook(bytes, None, true)?;
+    let data = load_workbook(bytes, None, true, Some(MAX_JSON_CELLS))?;
     // 警告の順序は従来どおり（フォームコントロール → VBA メタデータ → VBA 本体 → シート）。
     let mut warnings: Vec<String> = Vec::new();
     if let Some(e) = &data.form_controls_error {
@@ -632,15 +632,6 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Error> {
         let mut formulas: Vec<Json> = Vec::new();
         let range_ref = match content.bounds {
             Some((s, e)) => {
-                // 右下に数式だけのセルがあるだけで A1 から矩形全体を展開するため、
-                // セル数が上限を超えるシートは明示エラーにする。
-                let cells = (e.0 as u64 + 1).saturating_mul(e.1 as u64 + 1);
-                if cells > MAX_JSON_CELLS {
-                    return Err(Error::TooLarge(format!(
-                        "sheet `{}` expands to {} cells (limit {})",
-                        sheet.name, cells, MAX_JSON_CELLS
-                    )));
-                }
                 for r in 0..=e.0 {
                     let mut row = Vec::with_capacity(e.1 as usize + 1);
                     for c in 0..=e.1 {

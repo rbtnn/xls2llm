@@ -97,6 +97,10 @@ fn read_directory(data: &[u8]) -> Result<Directory, String> {
     if u16_at(data, eocd + 4) != Some(0) || u16_at(data, eocd + 6) != Some(0) {
         return Err("zip: multi-disk archives are not supported".to_string());
     }
+    // このディスクの件数と総件数が一致しないアーカイブは拒否する。
+    if u16_at(data, eocd + 8) != u16_at(data, eocd + 10) {
+        return Err("zip: multi-disk archives are not supported".to_string());
+    }
     let mut entries = u16_at(data, eocd + 10).unwrap_or(0) as u64;
     let mut cd_size = u32_at(data, eocd + 12).unwrap_or(0) as u64;
     let mut cd_offset = u32_at(data, eocd + 16).unwrap_or(0) as u64;
@@ -117,6 +121,9 @@ fn read_directory(data: &[u8]) -> Result<Directory, String> {
             return Err("zip: bad ZIP64 end of central directory".to_string());
         }
         if u32_at(data, z64 + 16) != Some(0) || u32_at(data, z64 + 20) != Some(0) {
+            return Err("zip: multi-disk archives are not supported".to_string());
+        }
+        if u64_at(data, z64 + 24) != u64_at(data, z64 + 32) {
             return Err("zip: multi-disk archives are not supported".to_string());
         }
         entries = u64_at(data, z64 + 32)
@@ -202,8 +209,15 @@ pub fn read_entry(data: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
         .ok_or_else(|| "zip: central directory is out of bounds".to_string())?;
     let mut at = 0usize;
     for _ in 0..dir.entries {
+        if at.checked_add(46).map(|end| end > cd.len()).unwrap_or(true) {
+            return Err("zip: truncated central directory entry".to_string());
+        }
         if u32_at(cd, at) != Some(CENTRAL_SIG) {
             return Err("zip: bad central directory entry".to_string());
+        }
+        // エントリの開始ディスクは 0 のみ（単一ディスク）。
+        if u16_at(cd, at + 34) != Some(0) {
+            return Err("zip: multi-disk archives are not supported".to_string());
         }
         let flags = u16_at(cd, at + 8).unwrap_or(0);
         let method = u16_at(cd, at + 10).unwrap_or(0);
@@ -238,12 +252,16 @@ pub fn read_entry(data: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
             .and_then(|v| v.checked_add(extra_len))
             .and_then(|v| v.checked_add(comment_len))
             .ok_or_else(|| "zip: bad central directory entry".to_string())?;
+        // レコード全体（名前・extra・コメント）が cd_size の内側に収まること。
+        if next > cd.len() {
+            return Err("zip: truncated central directory entry".to_string());
+        }
 
         if entry_name == name.as_bytes() {
             if flags & 0x1 != 0 {
                 return Err("zip: encrypted entries are not supported".to_string());
             }
-            return read_local(data, &entry, entry_name, flags).map(Some);
+            return read_local(data, &entry, entry_name, flags, cd_start).map(Some);
         }
         at = next;
     }
@@ -255,17 +273,34 @@ fn read_local(
     entry: &Entry,
     expected_name: &[u8],
     central_flags: u16,
+    cd_start: usize,
 ) -> Result<Vec<u8>, String> {
     let at = usize::try_from(entry.local_offset)
         .map_err(|_| "zip: bad local header offset".to_string())?;
     if u32_at(data, at) != Some(LOCAL_SIG) {
         return Err("zip: bad local header".to_string());
     }
-    // ローカルヘッダの方式・フラグ・名前がセントラルディレクトリと一致するか確認する。
-    if u16_at(data, at + 6).map(|f| f & 0x1) != Some(central_flags & 0x1)
+    // ローカルヘッダの方式・フラグ（暗号化・データ記述子）・名前が一致するか確認する。
+    let local_flags =
+        u16_at(data, at + 6).ok_or_else(|| "zip: truncated local header".to_string())?;
+    if (local_flags ^ central_flags) & 0x1 != 0
+        || (local_flags ^ central_flags) & 0x8 != 0
         || u16_at(data, at + 8) != Some(entry.method)
     {
         return Err("zip: local header disagrees with central directory".to_string());
+    }
+    // データ記述子を使わない場合は、ローカルの CRC・サイズが中央と一致すること。
+    if local_flags & 0x8 == 0 {
+        let local_crc = u32_at(data, at + 14).unwrap_or(0);
+        let local_compressed = u32_at(data, at + 18).unwrap_or(0) as u64;
+        let local_uncompressed = u32_at(data, at + 22).unwrap_or(0) as u64;
+        let size_matches = |local: u64, central: u64| local == 0xFFFF_FFFF || local == central;
+        if local_crc != entry.crc
+            || !size_matches(local_compressed, entry.compressed)
+            || !size_matches(local_uncompressed, entry.uncompressed)
+        {
+            return Err("zip: local header disagrees with central directory".to_string());
+        }
     }
     let name_len =
         u16_at(data, at + 26).ok_or_else(|| "zip: truncated local header".to_string())? as usize;
@@ -286,13 +321,15 @@ fn read_local(
         .ok_or_else(|| "zip: bad local header".to_string())?;
     let compressed_len =
         usize::try_from(entry.compressed).map_err(|_| "zip: bad compressed size".to_string())?;
+    let data_end = start
+        .checked_add(compressed_len)
+        .ok_or_else(|| "zip: bad compressed size".to_string())?;
+    // エントリのデータはセントラルディレクトリより前に収まること。
+    if cd_start > 0 && data_end > cd_start {
+        return Err("zip: entry data overlaps the central directory".to_string());
+    }
     let raw = data
-        .get(
-            start
-                ..start
-                    .checked_add(compressed_len)
-                    .ok_or_else(|| "zip: bad compressed size".to_string())?,
-        )
+        .get(start..data_end)
         .ok_or_else(|| "zip: entry data is out of bounds".to_string())?;
     if entry.uncompressed > MAX_ENTRY_BYTES {
         return Err("zip: entry is too large".to_string());
@@ -404,6 +441,23 @@ mod tests {
     }
 
     #[test]
+    fn rejects_data_descriptor_flag_mismatch() {
+        // 中央ディレクトリはデータ記述子なし、ローカルはあり → 不一致
+        let mut zip = SAMPLE_ZIP.to_vec();
+        zip[6] |= 0x8;
+        let err = read_entry(&zip, "xl/vbaProject.bin").unwrap_err();
+        assert!(err.contains("local header"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn rejects_local_crc_mismatch() {
+        let mut zip = SAMPLE_ZIP.to_vec();
+        zip[14] ^= 0xFF; // ローカルヘッダの CRC-32 を壊す
+        let err = read_entry(&zip, "xl/vbaProject.bin").unwrap_err();
+        assert!(err.contains("local header"), "unexpected error: {}", err);
+    }
+
+    #[test]
     fn rejects_stored_size_mismatch() {
         // 2 つ目のエントリ（stored の docProps/app.xml）のセントラル側の非圧縮サイズを壊す。
         let mut zip = SAMPLE_ZIP.to_vec();
@@ -425,6 +479,10 @@ mod tests {
         let size = u32::from_le_bytes([zip[cd + 24], zip[cd + 25], zip[cd + 26], zip[cd + 27]]);
         zip[cd + 24..cd + 28].copy_from_slice(&(size + 1).to_le_bytes());
         let err = read_entry(&zip, "docProps/app.xml").unwrap_err();
-        assert!(err.contains("size"), "unexpected error: {}", err);
+        assert!(
+            err.contains("size") || err.contains("local header"),
+            "unexpected error: {}",
+            err
+        );
     }
 }

@@ -35,15 +35,15 @@ xls2llm book.xlsm -e '=VLOOKUP(2,A1:B3,2,FALSE)' --sheet Data
   - 既定は 500 行 × 100 列です。
   - 省略した場合は Markdown に明示的な `Truncated` 行を出します。
 - `--no-vba` で VBA セクションを省略します。
-- `--no-formulas` で数式を省略し、キャッシュ値だけを出します。
+- `--no-formulas` で数式を省略し、キャッシュ値だけを出します。数式だけのセルもグリッドの範囲には含めます（セル位置を保つため）。
 - `-e FORMULA` / `--expr FORMULA` で数式を評価して結果だけを出力します。`eval` サブコマンドでも同じです。
   - セル参照・範囲・シート参照・3D 参照（`Sheet1:Sheet3!A1`）・名前定義・配列定数（`{1,2;3,4}`）・演算子・基本的な Excel 関数に対応します。
   - 配列同士の演算は要素ごとに計算します（`{1,2}+1` → `{2,3}`）。`@範囲` は数式セルの位置で暗黙的交差します。
   - `MATCH` / `VLOOKUP` の完全一致ではワイルドカード（`*` `?` `~`）を使えます。`INDEX` の行 0・列 0 は行全体・列全体を返します。
   - 外部ブック参照（`[Book.xlsx]Sheet1!A1`）と構造化参照（`Table1[列]`）は外部データ・テーブル定義を読まないため `#REF!` になります。
   - キャッシュのない数式セルは依存関係をたどって再計算します。循環参照は `#REF!`、未対応関数は `#UNIMPLEMENT!` になります。
-  - 評価エラー（`#VALUE!` / `#DIV/0!` / `#NAME?` など）は値として出力します（終了コードは 0）。構文エラーのみ終了コード 1 です。
-  - 1 回に展開するセル数の上限（100 万）を超える範囲参照は `#REF!` になります。
+  - 評価エラー（`#VALUE!` / `#DIV/0!` / `#NAME?` など）は値として出力します（終了コードは 0）。構文エラーやブック読み込み・出力書き込みの失敗は終了コード 1 です。
+  - 評価制限（入れ子の深さ、1 回の評価で展開するセル数の上限 200 万）を超えた場合はエラー終了します（`#REF!` などの値にはせず、`IFERROR` でも捕捉できません）。
   - 対応関数の例: `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `IF`, `IFERROR`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `MOD`, `POWER`, `SQRT`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `LEN`, `LEFT`, `RIGHT`, `MID`, `TRIM`, `UPPER`, `LOWER`, `CONCATENATE`, `VALUE`, `SUBSTITUTE`, `REPLACE`, `VLOOKUP`, `INDEX`, `MATCH`, `ROWS`, `COLUMNS`, `DATE`, `YEAR`, `MONTH`, `DAY`, `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`, `ISNA`, `TRUE`, `FALSE`, `NA`, `PI`。
 
 ## 出力例
