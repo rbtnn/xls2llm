@@ -2,9 +2,11 @@ use calamine::Data;
 use std::fmt::Write as FmtWrite;
 
 use crate::cellref::{cell_ref, column_name, parse_a1, parse_col};
+use crate::error::Error;
 use crate::json::Json;
 use crate::workbook::load_workbook;
 
+pub mod error;
 pub mod formula;
 mod cellref;
 pub mod json;
@@ -43,7 +45,7 @@ pub fn render_workbook(
     bytes: &[u8],
     file_name: &str,
     opts: &Options,
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<String, Error> {
     let data = load_workbook(bytes, opts.sheet.as_deref(), opts.include_vba)?;
     let file_name = if file_name.is_empty() {
         "workbook"
@@ -552,7 +554,7 @@ pub fn form_control_json(c: &xls_forms::XlsFormControl) -> Json {
 ///
 /// `rows` contains values only (null for empty cells), matching a 2-D
 /// worksheet view. Formulas and form controls are exposed separately.
-pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
+pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Error> {
     let data = load_workbook(bytes, None, true)?;
     let mut warnings = data.warnings;
 

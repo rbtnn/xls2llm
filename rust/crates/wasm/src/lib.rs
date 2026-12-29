@@ -125,7 +125,11 @@ pub unsafe extern "C" fn xls2llm_eval_formula(
                 .to_json_string(),
         ),
         Err(e) => pack_string(
-            Json::object(vec![("ok", Json::bool(false)), ("error", Json::str(e))]).to_json_string(),
+            Json::object(vec![
+                ("ok", Json::bool(false)),
+                ("error", Json::str(e.to_string())),
+            ])
+            .to_json_string(),
         ),
     }
 }

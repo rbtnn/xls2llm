@@ -4,8 +4,8 @@
 //! どちらもこのモデルを受け取り、出力形式だけを担当する。
 
 use calamine::{open_workbook_auto_from_rs, Data, Reader, SheetType, SheetVisible};
-use std::error::Error;
 
+use crate::error::Error;
 use crate::vba::{self, VbaModuleMeta, VbaProjectMeta};
 use crate::vba_lint::{self, VbaDiagnostic};
 use crate::xls_forms::{self, XlsFormControl};
@@ -84,7 +84,7 @@ pub(crate) fn load_workbook(
     bytes: &[u8],
     selected: Option<&str>,
     include_vba: bool,
-) -> Result<WorkbookData, Box<dyn Error>> {
+) -> Result<WorkbookData, Error> {
     let mut wb = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))?;
     let sheets_meta: Vec<(String, SheetType, SheetVisible)> = wb
         .sheets_metadata()
@@ -101,7 +101,7 @@ pub(crate) fn load_workbook(
     let names: Vec<String> = match selected {
         Some(want) => {
             if !all_sheet_names.iter().any(|n| n == want) {
-                return Err(format!("sheet not found: {}", want).into());
+                return Err(Error::SheetNotFound(want.to_string()));
             }
             vec![want.to_string()]
         }

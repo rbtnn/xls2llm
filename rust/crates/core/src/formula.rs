@@ -1,6 +1,7 @@
 use calamine::{open_workbook_auto_from_rs, Data, Reader};
 
 use crate::cellref::{parse_a1, parse_col};
+use crate::error::Error;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
@@ -488,7 +489,7 @@ pub struct FormulaBook {
 }
 
 impl FormulaBook {
-    pub fn open(bytes: &[u8]) -> Result<FormulaBook, Box<dyn std::error::Error>> {
+    pub fn open(bytes: &[u8]) -> Result<FormulaBook, Error> {
         let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes))?;
         let sheet_order = wb.sheet_names();
         let names = wb
@@ -1281,9 +1282,9 @@ pub fn eval_formula(
     bytes: &[u8],
     sheet: Option<&str>,
     expression: &str,
-) -> Result<String, String> {
-    let mut book = FormulaBook::open(bytes).map_err(|e| e.to_string())?;
-    let v = book.eval(sheet, expression)?;
+) -> Result<String, Error> {
+    let mut book = FormulaBook::open(bytes)?;
+    let v = book.eval(sheet, expression).map_err(Error::Formula)?;
     if let Value::Range(rows) = &v {
         return Ok(rows
             .first()
