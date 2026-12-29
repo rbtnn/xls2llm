@@ -1999,6 +1999,32 @@ impl FormulaBook {
             }
         }
 
+        // ROWS / COLUMNS は参照の論理的な寸法を返す（全列・全行参照を実体化しない）。
+        if fn_name == "ROWS" || fn_name == "COLUMNS" {
+            if args.len() != 1 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            if let Some((rows, cols)) = self.node_logical_shape(&args[0], sheet)? {
+                let n = if fn_name == "ROWS" { rows } else { cols };
+                return Ok(Value::Number(n as f64));
+            }
+            let v = self.eval_node(&args[0], sheet)?;
+            if let Some(code) = v.scalar_error() {
+                return Ok(Value::err(&code));
+            }
+            let n = match &v {
+                Value::Range(r) => {
+                    if fn_name == "ROWS" {
+                        r.len()
+                    } else {
+                        r.first().map(|x| x.len()).unwrap_or(0)
+                    }
+                }
+                _ => 1,
+            };
+            return Ok(Value::Number(n as f64));
+        }
+
         // SUMIF / AVERAGEIF の対象範囲が参照なら、条件範囲と同じ形状に左上から展開する。
         // 形状は論理的な寸法（全列・全行参照はシート全体）で比べる。
         if (fn_name == "SUMIF" || fn_name == "AVERAGEIF") && args.len() >= 3 {
@@ -2111,34 +2137,27 @@ impl FormulaBook {
                 return Ok(Value::err(&code));
             }
         }
-        // 参照の解決エラー（無効な参照）と、参照先セルのエラー値・参照以外の
-        // 引数のエラーを区別して伝播する。
+        // 参照として解決できた引数のエラー値は「参照先セルの値」なので関数側に任せる。
+        // 参照演算子・定義名が参照として解決できない場合だけ、エラー値そのものを伝播する。
         if !inspects_errors {
             for (i, a) in args.iter().enumerate() {
+                let ref_like = matches!(
+                    a,
+                    Node::Ref(_) | Node::Union(_) | Node::Intersect(_, _) | Node::Name(_)
+                );
+                if !ref_like {
+                    continue;
+                }
                 let Some(v) = vals.get(i) else { continue };
-                let is_ref = match a {
-                    Node::Ref(_) | Node::Union(_) | Node::Intersect(_, _) => true,
-                    Node::Name(n) => self.name_is_reference(n)?,
-                    _ => false,
-                };
+                if matches!(self.node_area(a, sheet)?, AreaResult::Area(_)) {
+                    continue;
+                }
                 // 範囲（複数セル）のエラー値は集計側の規則に任せる。
                 let scalar_err = match v {
                     Value::Range(_) => None,
                     other => other.scalar_error(),
                 };
-                if is_ref {
-                    // 存在しないシートなど参照そのものが無効なら #REF!。
-                    if matches!(self.node_area(a, sheet)?, AreaResult::InvalidRef) {
-                        return Ok(Value::err("#REF!"));
-                    }
-                    // 単一セル参照のエラーは「セルのエラー値」なので集計側に任せる。
-                    if !matches!(a, Node::Ref(_)) {
-                        if let Some(code) = scalar_err {
-                            return Ok(Value::err(&code));
-                        }
-                    }
-                } else if let Some(code) = scalar_err {
-                    // 参照ではない引数のエラー（#REF! リテラルや定数名など）は伝播。
+                if let Some(code) = scalar_err {
                     return Ok(Value::err(&code));
                 }
             }
@@ -2578,11 +2597,25 @@ impl<'a> Criterion<'a> {
         }
     }
 
-    /// この条件でセルを照合するときのステップ数（ワイルドカードのみ）。
+    /// 条件の前処理（解析・ワイルドカードのコンパイル）のステップ数。
+    fn prep_steps(&self) -> u64 {
+        let len = self.rest.len() as u64;
+        if self.wildcard.is_some() {
+            len.saturating_mul(2).saturating_add(2)
+        } else {
+            len.saturating_add(2)
+        }
+    }
+
+    /// この条件でセルを照合するときのステップ数（文字列比較・数値変換の長さを含む）。
     fn steps(&self, cell: &Value) -> u64 {
+        let text_cost = match cell.scalar() {
+            Value::Text(t) => t.len() as u64 + self.rest.len() as u64 + 1,
+            _ => 1,
+        };
         match (&self.wildcard, cell.scalar()) {
-            (Some(w), Value::Text(t)) => w.steps(t),
-            _ => 0,
+            (Some(w), Value::Text(t)) => w.steps(t).max(text_cost),
+            _ => text_cost,
         }
     }
 
@@ -2596,7 +2629,12 @@ impl<'a> Criterion<'a> {
                 _ => false,
             },
             Value::Bool(b) => matches!(cell, Value::Bool(x) if x == b),
-            Value::Empty => matches!(cell, Value::Empty),
+            // 条件に空セル参照を渡した場合は 0 として扱う（`""` の空白一致とは別）。
+            Value::Empty => match cell {
+                Value::Number(x) => *x == 0.0,
+                Value::Text(t) => t.trim().parse::<f64>().map(|x| x == 0.0).unwrap_or(false),
+                _ => false,
+            },
             Value::Error(_) | Value::Range(_) => false,
             Value::Text(_) => {
                 let op = self.op;
@@ -2792,6 +2830,9 @@ fn conditional(
         .iter()
         .map(|&(_, ci)| Criterion::new(&vals[ci]))
         .collect();
+    // 条件の前処理（解析とワイルドカードのコンパイル）を課金する。
+    let prep: u64 = criteria.iter().map(|c| c.prep_steps()).sum();
+    charge(expanded, prep, limit)?;
     let blank = Value::Empty;
     // 空白セルの照合結果は条件ごとに 1 回だけ求める。
     let blank_ok: Vec<bool> = criteria.iter().map(|c| c.matches(&blank)).collect();
@@ -2811,17 +2852,16 @@ fn conditional(
         for c in 0..scan_cols {
             let mut ok = true;
             for (k, crit) in criteria.iter().enumerate() {
-                // 照合 1 回につき最低 1 ステップを予算に計上する。
-                charge(expanded, 1, limit)?;
-                let matched = match grids[k].get(r, c) {
-                    Some(cell) => {
-                        let steps = crit.steps(cell);
-                        if steps > 1 {
-                            charge(expanded, steps - 1, limit)?;
-                        }
-                        crit.matches(cell)
-                    }
-                    // 実体範囲の外は空白（照合結果は再利用する）。
+                let cell = grids[k].get(r, c);
+                // 照合 1 回のコスト（文字列比較・数値変換を含む）を予算に計上する。
+                let steps = match cell {
+                    Some(c) => crit.steps(c),
+                    None => 1,
+                };
+                charge(expanded, steps, limit)?;
+                // 実体範囲の外は空白（照合結果は再利用する）。
+                let matched = match cell {
+                    Some(c) => crit.matches(c),
                     None => blank_ok[k],
                 };
                 if !matched {
@@ -3359,8 +3399,14 @@ fn format_number(value: f64, fmt: &str) -> String {
         None => (s.clone(), String::new()),
     };
     let mut int_str = int_str;
-    while int_str.len() < min_int {
-        int_str.insert(0, '0');
+    if int_str.len() < min_int {
+        // 先頭への 1 文字ずつの挿入は二次時間になるので、まとめて組み立てる。
+        let mut padded = String::with_capacity(min_int);
+        for _ in 0..(min_int - int_str.len()) {
+            padded.push('0');
+        }
+        padded.push_str(&int_str);
+        int_str = padded;
     }
     if min_int == 0 && int_str == "0" {
         // "#" のように必須桁がない書式では 0 を表示しない（TEXT(0,"#") → ""）。
@@ -3653,7 +3699,8 @@ fn text(name: &str, vals: &[Value], expanded: &mut u64, limit: u64) -> Result<Va
             }
             let hay_chars: Vec<char> = hay.chars().collect();
             let start = (start_f as usize).saturating_sub(1);
-            if start > hay_chars.len() {
+            // 開始位置は 1..=文字数（末尾の次の位置は範囲外）。空文字列への空検索だけ許す。
+            if start >= hay_chars.len() && !(hay_chars.is_empty() && needle.is_empty()) {
                 return Ok(Value::err("#VALUE!"));
             }
             let pos = if name == "FIND" {
@@ -3949,6 +3996,7 @@ fn lookup(
                 if v.scalar().is_error() {
                     return Ok(false);
                 }
+                charge(expanded, compare_cost(&lookup, v), limit)?;
                 if let (Some(w), Value::Text(t)) = (&wildcard, v.scalar()) {
                     charge(expanded, w.steps(t), limit)?;
                 }
@@ -4032,6 +4080,7 @@ fn lookup(
                 if row.is_empty() || row[0].is_error() {
                     continue;
                 }
+                charge(expanded, compare_cost(&lookup, &row[0]), limit)?;
                 if let (Some(w), Value::Text(t)) = (&wildcard, row[0].scalar()) {
                     charge(expanded, w.steps(t), limit)?;
                 }
@@ -4095,6 +4144,7 @@ fn lookup(
                 if cell.is_error() {
                     continue;
                 }
+                charge(expanded, compare_cost(&lookup, cell), limit)?;
                 if let (Some(w), Value::Text(t)) = (&wildcard, cell.scalar()) {
                     charge(expanded, w.steps(t), limit)?;
                 }
@@ -4717,6 +4767,16 @@ impl Wildcard {
 }
 
 /// 検索値がテキストのワイルドカードならパターン照合、それ以外は通常の比較。
+/// 検索値と候補 1 セルの比較コスト（文字列の長さを含むステップ数）。
+fn compare_cost(lookup: &Value, candidate: &Value) -> u64 {
+    let len = |v: &Value| match v.scalar() {
+        Value::Text(t) => t.len() as u64,
+        _ => 0,
+    };
+    1u64.saturating_add(len(lookup))
+        .saturating_add(len(candidate))
+}
+
 fn lookup_matches(
     lookup: &Value,
     candidate: &Value,
@@ -5856,16 +5916,20 @@ mod tests {
         );
         // SEARCH の範囲外開始位置でも前処理を課金し、FIND はバイト長で課金する
         let mut book = FormulaBook::open(&bytes).unwrap();
-        book.max_eval_cells = 5;
+        book.max_eval_cells = 3;
         assert!(book.eval(Some("Data"), "=SEARCH(\"b\",\"abc\",4)").is_err());
         let mut book = FormulaBook::open(&bytes).unwrap();
-        book.max_eval_cells = 6;
+        book.max_eval_cells = 4;
         assert_eq!(
             book.eval(Some("Data"), "=SEARCH(\"b\",\"abc\",4)")
                 .unwrap()
                 .to_display(),
             "#VALUE!"
         );
+        // 開始位置が文字数を超えたら検索前に #VALUE!（空にも一致するパターンで確認）
+        assert_eq!(eval("=SEARCH(\"*\",\"abc\",4)"), "#VALUE!");
+        assert_eq!(eval("=SEARCH(\"*\",\"abc\",3)"), "3");
+        assert_eq!(eval("=FIND(\"\",\"abc\",4)"), "#VALUE!");
         let mut book = FormulaBook::open(&bytes).unwrap();
         book.max_eval_cells = 11;
         assert!(book.eval(Some("Data"), "=FIND(\"あ\",\"あいう\")").is_err());
@@ -5876,6 +5940,77 @@ mod tests {
                 .unwrap()
                 .to_display(),
             "1"
+        );
+    }
+
+    #[test]
+    fn review_round6_fixes() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        // 参照先セルのエラー値は集計関数の規則に任せ、参照の解決失敗だけ伝播する
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.names
+            .insert("BAD_CELL".to_string(), "Data!$F$2".to_string());
+        book.names
+            .insert("BROKEN".to_string(), "=#REF!".to_string());
+        for (expr, want) in [
+            ("=COUNT(BAD_CELL)", "0"),
+            ("=COUNT(F2 F2)", "0"),
+            ("=COUNTA(NA())", "1"),
+            ("=COUNT(BROKEN)", "#REF!"),
+            ("=COUNT(Missing!A1)", "#REF!"),
+            ("=COUNT((F2,A1))", "1"),
+            ("=SUM((A1,F2))", "#N/A"),
+        ] {
+            assert_eq!(
+                book.eval(Some("Data"), expr).unwrap().to_display(),
+                want,
+                "{}",
+                expr
+            );
+        }
+        // 条件に空セル参照を渡した場合は 0 として扱う（空白一致とは別）
+        let grid = Value::Range(vec![vec![Value::Number(0.0), Value::Number(5.0)]]);
+        let vals = vec![grid.clone(), Value::Empty];
+        let shapes = vec![Some((1, 2)), None];
+        let mut expanded = 0u64;
+        let r = conditional("COUNTIF", &vals, &shapes, &mut expanded, 1_000_000).unwrap();
+        assert_eq!(r.to_display(), "1");
+        // 明示的な "" は空白セルに一致する
+        let grid2 = Value::Range(vec![vec![Value::Empty, Value::Number(5.0)]]);
+        let vals = vec![grid2, Value::Text(String::new())];
+        let mut expanded = 0u64;
+        let r = conditional("COUNTIF", &vals, &shapes, &mut expanded, 1_000_000).unwrap();
+        assert_eq!(r.to_display(), "1");
+        // 全列・全行参照の寸法は論理形状を返す
+        assert_eq!(eval("=ROWS(A:A)"), "1048576");
+        assert_eq!(eval("=COLUMNS(2:2)"), "16384");
+        assert_eq!(eval("=ROWS(2:2)"), "1");
+        assert_eq!(eval("=COLUMNS(A:C)"), "3");
+        assert_eq!(eval("=ROWS(Missing!A1)"), "#REF!");
+        // 条件の前処理と照合コストの予算境界:
+        // 実体 4 + 前処理 6 + 照合 (2 セル × 2 条件 × 3) = 22
+        let g = Value::Range(vec![vec![Value::Text("a".to_string()); 2]]);
+        let vals = vec![
+            g.clone(),
+            Value::Text("a".to_string()),
+            g,
+            Value::Text("a".to_string()),
+        ];
+        let shapes = vec![Some((1, 2)), None, Some((1, 2)), None];
+        let mut expanded = 0u64;
+        assert!(conditional("COUNTIFS", &vals, &shapes, &mut expanded, 21).is_err());
+        let mut expanded = 0u64;
+        let r = conditional("COUNTIFS", &vals, &shapes, &mut expanded, 22).unwrap();
+        assert_eq!(r.to_display(), "2");
+        // 長いゼロ埋め書式でも二次時間にならない（結果長 1000）
+        let fmt = "0".repeat(1000);
+        assert_eq!(
+            eval(&format!("=TEXT(1,\"{}\")", fmt)),
+            format!("{}1", "0".repeat(999))
         );
     }
 
