@@ -41,8 +41,7 @@ impl Value {
                 if t.is_empty() {
                     return Ok(0.0);
                 }
-                t.parse::<f64>()
-                    .map_err(|_| "#VALUE!".to_string())
+                t.parse::<f64>().map_err(|_| "#VALUE!".to_string())
             }
             Value::Error(e) => Err(e.clone()),
             Value::Range(_) => Err("#VALUE!".to_string()),
@@ -178,13 +177,19 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
         if c == '#' {
             let start = i;
             i += 1;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '/' || chars[i] == '!' || chars[i] == '?') {
+            while i < chars.len()
+                && (chars[i].is_alphanumeric()
+                    || chars[i] == '/'
+                    || chars[i] == '!'
+                    || chars[i] == '?')
+            {
                 i += 1;
             }
             out.push(Tok::Err(chars[start..i].iter().collect()));
             continue;
         }
-        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) {
+        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+        {
             let start = i;
             while i < chars.len() && chars[i].is_ascii_digit() {
                 i += 1;
@@ -450,7 +455,13 @@ impl Parser {
                 if let Tok::Word(w2) = self.current().clone() {
                     if let Some(c2) = parse_col(&w2) {
                         self.advance();
-                        return Ok(Node::Ref(RefNode { sheet, r1: 0, c1: c, r2: 0, c2 }));
+                        return Ok(Node::Ref(RefNode {
+                            sheet,
+                            r1: 0,
+                            c1: c,
+                            r2: 0,
+                            c2,
+                        }));
                     }
                 }
             }
@@ -468,9 +479,21 @@ impl Parser {
                 x => return Err(format!("expected range end, got {:?}", x)),
             };
             let (r2, c2) = parse_a1(&w2).ok_or_else(|| format!("bad range end: {}", w2))?;
-            return Ok(Node::Ref(RefNode { sheet, r1, c1, r2, c2 }));
+            return Ok(Node::Ref(RefNode {
+                sheet,
+                r1,
+                c1,
+                r2,
+                c2,
+            }));
         }
-        Ok(Node::Ref(RefNode { sheet, r1, c1, r2: r1, c2: c1 }))
+        Ok(Node::Ref(RefNode {
+            sheet,
+            r1,
+            c1,
+            r2: r1,
+            c2: c1,
+        }))
     }
 }
 
@@ -675,7 +698,9 @@ impl FormulaBook {
                         p.parse()
                     });
                     match parsed {
-                        Ok(ast) => self.eval_node(&ast, sheet).unwrap_or_else(|e| Value::err(&e)),
+                        Ok(ast) => self
+                            .eval_node(&ast, sheet)
+                            .unwrap_or_else(|e| Value::err(&e)),
                         Err(_) => Value::err("#NAME?"),
                     }
                 };
@@ -782,8 +807,8 @@ fn call_function(name: &str, vals: &[Value], flat: &[Value]) -> Result<Value, St
         "ABS" | "INT" | "SQRT" | "MOD" | "POWER" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" => {
             numeric(name, vals)
         }
-        "LEN" | "TRIM" | "UPPER" | "LOWER" | "VALUE" | "LEFT" | "RIGHT" | "MID"
-        | "CONCATENATE" | "SUBSTITUTE" | "REPLACE" => text(name, vals),
+        "LEN" | "TRIM" | "UPPER" | "LOWER" | "VALUE" | "LEFT" | "RIGHT" | "MID" | "CONCATENATE"
+        | "SUBSTITUTE" | "REPLACE" => text(name, vals),
         "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" => info(name, vals),
         "ROWS" | "COLUMNS" | "INDEX" | "MATCH" | "VLOOKUP" => lookup(name, vals),
         "DATE" | "YEAR" | "MONTH" | "DAY" => date(name, vals),
@@ -819,11 +844,7 @@ fn aggregate(name: &str, flat: &[Value]) -> Result<Value, String> {
             nums.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
         }),
         "COUNT" => Value::Number(nums.len() as f64),
-        _ => Value::Number(
-            flat.iter()
-                .filter(|v| !matches!(v, Value::Empty))
-                .count() as f64,
-        ),
+        _ => Value::Number(flat.iter().filter(|v| !matches!(v, Value::Empty)).count() as f64),
     })
 }
 
@@ -1269,7 +1290,13 @@ fn compare_values(a: &Value, b: &Value) -> i32 {
         };
     }
     if let (Ok(x), Ok(y)) = (a.to_number(), b.to_number()) {
-        return if x < y { -1 } else if x > y { 1 } else { 0 };
+        return if x < y {
+            -1
+        } else if x > y {
+            1
+        } else {
+            0
+        };
     }
     match a.to_text().to_lowercase().cmp(&b.to_text().to_lowercase()) {
         std::cmp::Ordering::Less => -1,
@@ -1278,11 +1305,7 @@ fn compare_values(a: &Value, b: &Value) -> i32 {
     }
 }
 
-pub fn eval_formula(
-    bytes: &[u8],
-    sheet: Option<&str>,
-    expression: &str,
-) -> Result<String, Error> {
+pub fn eval_formula(bytes: &[u8], sheet: Option<&str>, expression: &str) -> Result<String, Error> {
     let mut book = FormulaBook::open(bytes)?;
     let v = book.eval(sheet, expression).map_err(Error::Formula)?;
     if let Value::Range(rows) = &v {
@@ -1294,7 +1317,6 @@ pub fn eval_formula(
     }
     Ok(v.to_display())
 }
-
 
 #[cfg(test)]
 mod tests {

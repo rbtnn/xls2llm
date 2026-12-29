@@ -6,9 +6,9 @@ use crate::error::Error;
 use crate::json::Json;
 use crate::workbook::load_workbook;
 
+mod cellref;
 pub mod error;
 pub mod formula;
-mod cellref;
 pub mod json;
 pub mod vba;
 pub mod vba_lint;
@@ -41,11 +41,7 @@ impl Default for Options {
     }
 }
 
-pub fn render_workbook(
-    bytes: &[u8],
-    file_name: &str,
-    opts: &Options,
-) -> Result<String, Error> {
+pub fn render_workbook(bytes: &[u8], file_name: &str, opts: &Options) -> Result<String, Error> {
     let data = load_workbook(bytes, opts.sheet.as_deref(), opts.include_vba)?;
     let file_name = if file_name.is_empty() {
         "workbook"
@@ -359,10 +355,7 @@ pub fn render_workbook(
 
     if opts.include_vba && !data.vba.modules.is_empty() {
         let diagnostics = &data.vba.diagnostics;
-        let errors = diagnostics
-            .iter()
-            .filter(|d| d.severity == "error")
-            .count();
+        let errors = diagnostics.iter().filter(|d| d.severity == "error").count();
         let warnings_count = diagnostics
             .iter()
             .filter(|d| d.severity == "warning")
@@ -570,10 +563,13 @@ pub fn form_control_json(c: &xls_forms::XlsFormControl) -> Json {
         ("objectType", Json::int(c.object_type)),
         ("kind", Json::str(xls_forms::form_type_name(c.object_type))),
         ("optionIndex", Json::opt_size(c.option_index)),
-        ("checked", match c.checked {
-            Some(v) => Json::bool(v),
-            None => Json::Null,
-        }),
+        (
+            "checked",
+            match c.checked {
+                Some(v) => Json::bool(v),
+                None => Json::Null,
+            },
+        ),
     ])
 }
 

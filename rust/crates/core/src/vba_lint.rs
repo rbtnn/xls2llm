@@ -401,7 +401,6 @@ fn parse_proc_header(tokens: &[Token]) -> Option<(&'static str, String, usize)> 
     Some((kind, rest[i].text.clone(), i))
 }
 
-
 fn parse_param_infos(tokens: &[Token], start: usize) -> Vec<ParamInfo> {
     let mut out = Vec::new();
     let mut i = start;
@@ -516,10 +515,7 @@ fn parse_proc_signature(tokens: &[Token]) -> Option<ProcSignature> {
     })
 }
 
-fn merge_signature(
-    sigs: &mut HashMap<String, Option<ProcSignature>>,
-    sig: ProcSignature,
-) {
+fn merge_signature(sigs: &mut HashMap<String, Option<ProcSignature>>, sig: ProcSignature) {
     let key = norm_var(&sig.name);
     match sigs.get(&key) {
         None => {
@@ -542,10 +538,7 @@ fn check_proc_calls(
 ) {
     let toks = &line.tokens;
     for i in 0..toks.len() {
-        if toks[i].kind != TokKind::Word
-            || i + 1 >= toks.len()
-            || !toks[i + 1].is_sym("(")
-        {
+        if toks[i].kind != TokKind::Word || i + 1 >= toks.len() || !toks[i + 1].is_sym("(") {
             continue;
         }
         if i > 0 && toks[i - 1].is_sym(".") {
@@ -624,8 +617,20 @@ fn declaration_names(tokens: &[Token], start: usize) -> Vec<String> {
             let l = t.lower();
             if matches!(
                 l.as_str(),
-                "preserve" | "withevents" | "as" | "new" | "long" | "string" | "variant"
-                    | "dim" | "private" | "public" | "global" | "static" | "const" | "redim"
+                "preserve"
+                    | "withevents"
+                    | "as"
+                    | "new"
+                    | "long"
+                    | "string"
+                    | "variant"
+                    | "dim"
+                    | "private"
+                    | "public"
+                    | "global"
+                    | "static"
+                    | "const"
+                    | "redim"
             ) {
                 i += 1;
                 continue;
@@ -1243,9 +1248,14 @@ mod tests {
     fn detects_duplicate_parameters_and_locals() {
         let d = analyze_modules(&[(
             "Module1".to_string(),
-            "Sub Test(x As Long, x As Long)\n Dim y As Long\n Dim y As String\nEnd Sub\n".to_string(),
+            "Sub Test(x As Long, x As Long)\n Dim y As Long\n Dim y As String\nEnd Sub\n"
+                .to_string(),
         )]);
-        assert!(d.iter().filter(|x| x.code == "VBA2002").count() >= 2, "{:?}", d);
+        assert!(
+            d.iter().filter(|x| x.code == "VBA2002").count() >= 2,
+            "{:?}",
+            d
+        );
     }
 
     #[test]
