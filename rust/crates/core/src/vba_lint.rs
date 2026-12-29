@@ -727,7 +727,6 @@ fn analyze_module(
 ) {
     let lines = logical_lines(code, module, diagnostics);
     let mut m = ModuleScope::default();
-    let mut module_proc_lines = HashMap::new();
 
     for line in &lines {
         let raw = line.raw.trim();
@@ -735,18 +734,7 @@ fn analyze_module(
             continue;
         }
         if raw.starts_with('#') {
-            let l = raw.to_ascii_lowercase();
-            if l.starts_with("#if") {
-                m.cond_seq += 1;
-                m.cond_stack.push(m.cond_seq);
-            } else if l.starts_with("#else") {
-                if let Some(last) = m.cond_stack.last_mut() {
-                    m.cond_seq += 1;
-                    *last = m.cond_seq;
-                }
-            } else if l.starts_with("#end if") || l == "#endif" {
-                m.cond_stack.pop();
-            }
+            update_cond_stack(raw, &mut m);
             continue;
         }
         if line.tokens.is_empty() {
@@ -756,143 +744,203 @@ fn analyze_module(
         if line.tokens[0].is_word("attribute") || line.tokens[0].is_word("rem") {
             continue;
         }
-
-        // Labels: Name:
-        if line.tokens.len() >= 2
-            && line.tokens[0].kind == TokKind::Word
-            && line.tokens[1].is_sym(":")
+        if handle_label(line, module, &mut m, diagnostics)
+            || handle_option_explicit(line, &mut m)
+            || handle_api_declaration(line, &mut m)
+            || handle_proc_header(line, module, &mut m, diagnostics)
+            || handle_block_statement(line, module, &mut m, diagnostics)
+            || handle_declaration(line, module, &mut m, diagnostics)
         {
-            let label = norm_var(&line.tokens[0].text);
-            if let Some(p) = current_proc_mut(&mut m) {
-                if !p.labels.insert(label.clone()) {
-                    diagnostics.push(VbaDiagnostic {
-                        module: module.to_string(),
-                        line: line.line,
-                        severity: "error",
-                        code: "VBA1004",
-                        message: format!("duplicate label: {}", line.tokens[0].text),
-                    });
-                }
-            }
             continue;
         }
+        check_undeclared_assignment(line, module, &m, diagnostics);
+        check_proc_calls(line, module, sigs, diagnostics);
+        collect_gotos(line, &mut m);
+    }
 
-        if line.tokens[0].is_word("option")
-            && line.tokens.len() >= 2
-            && line.tokens[1].is_word("explicit")
-        {
-            if m.proc_scopes.is_empty() {
-                m.option_explicit = true;
-            }
-            continue;
+    finish_module(module, &m, diagnostics);
+}
+
+/// `#If` / `#Else` / `#End If` の条件分岐の入れ子を追う。
+fn update_cond_stack(raw: &str, m: &mut ModuleScope) {
+    let l = raw.to_ascii_lowercase();
+    if l.starts_with("#if") {
+        m.cond_seq += 1;
+        m.cond_stack.push(m.cond_seq);
+    } else if l.starts_with("#else") {
+        if let Some(last) = m.cond_stack.last_mut() {
+            m.cond_seq += 1;
+            *last = m.cond_seq;
         }
+    } else if l.starts_with("#end if") || l == "#endif" {
+        m.cond_stack.pop();
+    }
+}
 
-        // API declarations
-        if line.tokens.iter().any(|t| t.is_word("declare")) {
-            if let Some(idx) = line
-                .tokens
-                .iter()
-                .position(|t| t.is_word("sub") || t.is_word("function"))
-            {
-                if idx + 1 < line.tokens.len() {
-                    let name = norm_var(&line.tokens[idx + 1].text);
-                    m.vars.insert(name.clone());
-                    m.procedures.insert(name);
-                }
-            }
-            continue;
-        }
-
-        if let Some((kind, name, name_idx)) = parse_proc_header(&line.tokens) {
-            let key = norm_var(&name);
-            let ctx = m
-                .cond_stack
-                .iter()
-                .map(|v| v.to_string())
-                .collect::<Vec<_>>()
-                .join(".");
-            let proc_key = format!("{}|{}", key, ctx);
-            m.procedures.insert(key.clone());
-            if !m.proc_contexts.insert(proc_key) {
+/// `Name:` 形式のラベル定義。
+fn handle_label(
+    line: &LogicalLine,
+    module: &str,
+    m: &mut ModuleScope,
+    diagnostics: &mut Vec<VbaDiagnostic>,
+) -> bool {
+    if line.tokens.len() >= 2 && line.tokens[0].kind == TokKind::Word && line.tokens[1].is_sym(":")
+    {
+        let label = norm_var(&line.tokens[0].text);
+        if let Some(p) = current_proc_mut(m) {
+            if !p.labels.insert(label) {
                 diagnostics.push(VbaDiagnostic {
                     module: module.to_string(),
                     line: line.line,
                     severity: "error",
-                    code: "VBA1003",
-                    message: format!("duplicate procedure: {}", name),
+                    code: "VBA1004",
+                    message: format!("duplicate label: {}", line.tokens[0].text),
                 });
             }
-            if !m.proc_scopes.is_empty() {
-                diagnostics.push(VbaDiagnostic {
-                    module: module.to_string(),
-                    line: line.line,
-                    severity: "error",
-                    code: "VBA1002",
-                    message: format!(
-                        "nested procedure: {} inside {}",
-                        name,
-                        m.proc_scopes.last().unwrap().name
-                    ),
-                });
-            }
-            let mut scope = ProcScope {
-                name: name.clone(),
-                locals: HashSet::new(),
-                labels: HashSet::new(),
-                gotos: Vec::new(),
-            };
-            let mut seen_params = HashSet::new();
-            for p in parse_param_infos(&line.tokens, name_idx + 1) {
-                if !seen_params.insert(p.name.clone()) {
-                    diagnostics.push(VbaDiagnostic {
-                        module: module.to_string(),
-                        line: line.line,
-                        severity: "error",
-                        code: "VBA2002",
-                        message: format!("duplicate declaration: {}", p.name),
-                    });
-                }
-                scope.locals.insert(p.name);
-            }
-            if kind == "Function" {
-                scope.locals.insert(key.clone());
-            }
-            m.proc_scopes.push(scope);
-            m.blocks.push(Block {
-                kind,
+        }
+        return true;
+    }
+    false
+}
+
+/// `Option Explicit`
+fn handle_option_explicit(line: &LogicalLine, m: &mut ModuleScope) -> bool {
+    if line.tokens[0].is_word("option")
+        && line.tokens.len() >= 2
+        && line.tokens[1].is_word("explicit")
+    {
+        if m.proc_scopes.is_empty() {
+            m.option_explicit = true;
+        }
+        return true;
+    }
+    false
+}
+
+/// `Declare Sub` / `Declare Function`
+fn handle_api_declaration(line: &LogicalLine, m: &mut ModuleScope) -> bool {
+    if !line.tokens.iter().any(|t| t.is_word("declare")) {
+        return false;
+    }
+    if let Some(idx) = line
+        .tokens
+        .iter()
+        .position(|t| t.is_word("sub") || t.is_word("function"))
+    {
+        if idx + 1 < line.tokens.len() {
+            let name = norm_var(&line.tokens[idx + 1].text);
+            m.vars.insert(name.clone());
+            m.procedures.insert(name);
+        }
+    }
+    true
+}
+
+/// `Sub` / `Function` / `Property` のヘッダ。
+fn handle_proc_header(
+    line: &LogicalLine,
+    module: &str,
+    m: &mut ModuleScope,
+    diagnostics: &mut Vec<VbaDiagnostic>,
+) -> bool {
+    let Some((kind, name, name_idx)) = parse_proc_header(&line.tokens) else {
+        return false;
+    };
+    let key = norm_var(&name);
+    let ctx = m
+        .cond_stack
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(".");
+    let proc_key = format!("{}|{}", key, ctx);
+    m.procedures.insert(key.clone());
+    if !m.proc_contexts.insert(proc_key) {
+        diagnostics.push(VbaDiagnostic {
+            module: module.to_string(),
+            line: line.line,
+            severity: "error",
+            code: "VBA1003",
+            message: format!("duplicate procedure: {}", name),
+        });
+    }
+    if !m.proc_scopes.is_empty() {
+        diagnostics.push(VbaDiagnostic {
+            module: module.to_string(),
+            line: line.line,
+            severity: "error",
+            code: "VBA1002",
+            message: format!(
+                "nested procedure: {} inside {}",
+                name,
+                m.proc_scopes.last().unwrap().name
+            ),
+        });
+    }
+    let mut scope = ProcScope {
+        name: name.clone(),
+        locals: HashSet::new(),
+        labels: HashSet::new(),
+        gotos: Vec::new(),
+    };
+    let mut seen_params = HashSet::new();
+    for p in parse_param_infos(&line.tokens, name_idx + 1) {
+        if !seen_params.insert(p.name.clone()) {
+            diagnostics.push(VbaDiagnostic {
+                module: module.to_string(),
                 line: line.line,
-                name: Some(name.clone()),
+                severity: "error",
+                code: "VBA2002",
+                message: format!("duplicate declaration: {}", p.name),
             });
-            module_proc_lines.insert(key, line.line);
-            continue;
         }
+        scope.locals.insert(p.name);
+    }
+    if kind == "Function" {
+        scope.locals.insert(key);
+    }
+    m.proc_scopes.push(scope);
+    m.blocks.push(Block {
+        kind,
+        line: line.line,
+        name: Some(name),
+    });
+    true
+}
 
-        let first = line.tokens[0].lower();
-        if first == "end"
-            && line.tokens.len() >= 2 {
-                let what = line.tokens[1].lower();
-                let kind = match what.as_str() {
-                    "sub" => Some("Sub"),
-                    "function" => Some("Function"),
-                    "property" => Some("Property"),
-                    "if" => Some("If"),
-                    "with" => Some("With"),
-                    "select" => Some("Select"),
-                    "type" => Some("Type"),
-                    "enum" => Some("Enum"),
-                    _ => None,
-                };
-                if let Some(kind) = kind {
-                    ensure_block_end(&mut m, kind, line.line, module, diagnostics);
-                    if matches!(kind, "Sub" | "Function" | "Property")
-                        && (m.proc_scopes.len() > 1 || !m.proc_scopes.is_empty()) {
-                            m.proc_scopes.pop();
-                        }
-                    continue;
-                }
+/// `End ...` / `Else` / `Case` / `Next` / `Loop` / `Wend` と各ブロックの開始。
+fn handle_block_statement(
+    line: &LogicalLine,
+    module: &str,
+    m: &mut ModuleScope,
+    diagnostics: &mut Vec<VbaDiagnostic>,
+) -> bool {
+    let first = line.tokens[0].lower();
+
+    if first == "end" && line.tokens.len() >= 2 {
+        let what = line.tokens[1].lower();
+        let kind = match what.as_str() {
+            "sub" => Some("Sub"),
+            "function" => Some("Function"),
+            "property" => Some("Property"),
+            "if" => Some("If"),
+            "with" => Some("With"),
+            "select" => Some("Select"),
+            "type" => Some("Type"),
+            "enum" => Some("Enum"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            ensure_block_end(m, kind, line.line, module, diagnostics);
+            if matches!(kind, "Sub" | "Function" | "Property") && !m.proc_scopes.is_empty() {
+                m.proc_scopes.pop();
             }
+            return true;
+        }
+    }
 
-        if first == "elseif" || first == "else" {
+    match first.as_str() {
+        "elseif" | "else" => {
             if !matches!(m.blocks.last(), Some(b) if b.kind == "If") {
                 diagnostics.push(VbaDiagnostic {
                     module: module.to_string(),
@@ -902,9 +950,9 @@ fn analyze_module(
                     message: format!("{} outside If block", line.tokens[0].text),
                 });
             }
-            continue;
+            true
         }
-        if first == "case" {
+        "case" => {
             if !matches!(m.blocks.last(), Some(b) if b.kind == "Select") {
                 diagnostics.push(VbaDiagnostic {
                     module: module.to_string(),
@@ -914,23 +962,22 @@ fn analyze_module(
                     message: "Case outside Select Case".to_string(),
                 });
             }
-            continue;
+            true
         }
-        if first == "next" {
-            pop_block(&mut m, "For", line.line, module, diagnostics);
-            continue;
+        "next" => {
+            pop_block(m, "For", line.line, module, diagnostics);
+            true
         }
-        if first == "loop" {
-            pop_block(&mut m, "Do", line.line, module, diagnostics);
-            continue;
+        "loop" => {
+            pop_block(m, "Do", line.line, module, diagnostics);
+            true
         }
-        if first == "wend" {
-            pop_block(&mut m, "While", line.line, module, diagnostics);
-            continue;
+        "wend" => {
+            pop_block(m, "While", line.line, module, diagnostics);
+            true
         }
-        if first == "if" {
-            let then_pos = line.tokens.iter().position(|t| t.is_word("then"));
-            if then_pos.is_none() {
+        "if" => {
+            let Some(then_pos) = line.tokens.iter().position(|t| t.is_word("then")) else {
                 diagnostics.push(VbaDiagnostic {
                     module: module.to_string(),
                     line: line.line,
@@ -938,9 +985,8 @@ fn analyze_module(
                     code: "VBA1008",
                     message: "If without Then".to_string(),
                 });
-                continue;
-            }
-            let then_pos = then_pos.unwrap();
+                return true;
+            };
             let has_after = line.tokens[then_pos + 1..].iter().any(|t| !t.is_sym(":"));
             if !has_after {
                 m.blocks.push(Block {
@@ -949,49 +995,49 @@ fn analyze_module(
                     name: None,
                 });
             }
-            continue;
+            true
         }
-        if first == "for" {
+        "for" => {
             m.blocks.push(Block {
                 kind: "For",
                 line: line.line,
                 name: None,
             });
-            continue;
+            true
         }
-        if first == "do" {
+        "do" => {
             m.blocks.push(Block {
                 kind: "Do",
                 line: line.line,
                 name: None,
             });
-            continue;
+            true
         }
-        if first == "select" {
+        "select" => {
             m.blocks.push(Block {
                 kind: "Select",
                 line: line.line,
                 name: None,
             });
-            continue;
+            true
         }
-        if first == "with" {
+        "with" => {
             m.blocks.push(Block {
                 kind: "With",
                 line: line.line,
                 name: None,
             });
-            continue;
+            true
         }
-        if first == "while" {
+        "while" => {
             m.blocks.push(Block {
                 kind: "While",
                 line: line.line,
                 name: None,
             });
-            continue;
+            true
         }
-        if first == "type" || first == "enum" {
+        "type" | "enum" => {
             let kind = if first == "type" { "Type" } else { "Enum" };
             m.blocks.push(Block {
                 kind,
@@ -1001,85 +1047,103 @@ fn analyze_module(
             if line.tokens.len() >= 2 {
                 m.vars.insert(norm_var(&line.tokens[1].text));
             }
-            continue;
+            true
         }
+        _ => false,
+    }
+}
 
-        // Declarations
-        let decl_idx = line
-            .tokens
-            .iter()
-            .position(|t| t.kind == TokKind::Word && is_declaration_keyword(&t.lower()));
-        if let Some(di) = decl_idx {
-            // Ignore declaration keywords that are not at statement start unless a label was skipped.
-            if di == 0 {
-                let names = declaration_names(&line.tokens, di + 1);
-                for n in names {
-                    let added = add_local(&mut m, &n);
-                    if !added && m.cond_stack.is_empty() {
-                        diagnostics.push(VbaDiagnostic {
-                            module: module.to_string(),
-                            line: line.line,
-                            severity: "error",
-                            code: "VBA2002",
-                            message: format!("duplicate declaration: {}", n),
-                        });
-                    }
-                }
-                continue;
-            }
-        }
-
-        // Procedure return/name assignment and Undeclared simple assignments (warning)
-        if m.option_explicit {
-            let mut start = 0usize;
-            if line.tokens[0].is_word("set") || line.tokens[0].is_word("let") {
-                start = 1;
-            }
-            if start + 1 < line.tokens.len()
-                && line.tokens[start].kind == TokKind::Word
-                && line.tokens[start + 1].is_sym("=")
-            {
-                let name = norm_var(&line.tokens[start].text);
-                let known = m.vars.contains(&name)
-                    || m.procedures.contains(&name)
-                    || m.proc_scopes
-                        .last()
-                        .map(|p| p.locals.contains(&name))
-                        .unwrap_or(false)
-                    || m.proc_scopes
-                        .last()
-                        .map(|p| p.name.eq_ignore_ascii_case(&name))
-                        .unwrap_or(false);
-                if !known {
-                    diagnostics.push(VbaDiagnostic {
-                        module: module.to_string(),
-                        line: line.line,
-                        severity: "warning",
-                        code: "VBA1007",
-                        message: format!(
-                            "variable '{}' is not declared (Option Explicit)",
-                            line.tokens[start].text
-                        ),
-                    });
-                }
-            }
-        }
-
-        check_proc_calls(line, module, sigs, diagnostics);
-
-        // GoTo / GoSub target collection
-        for i in 0..line.tokens.len() {
-            if (line.tokens[i].is_word("goto") || line.tokens[i].is_word("gosub"))
-                && i + 1 < line.tokens.len() && line.tokens[i + 1].kind == TokKind::Word {
-                    if let Some(p) = current_proc_mut(&mut m) {
-                        p.gotos
-                            .push((line.line, line.tokens[i + 1].text.to_ascii_lowercase()));
-                    }
-                }
+/// `Dim` / `Const` / `Private` などの宣言。
+fn handle_declaration(
+    line: &LogicalLine,
+    module: &str,
+    m: &mut ModuleScope,
+    diagnostics: &mut Vec<VbaDiagnostic>,
+) -> bool {
+    let decl_idx = line
+        .tokens
+        .iter()
+        .position(|t| t.kind == TokKind::Word && is_declaration_keyword(&t.lower()));
+    // 文頭にない宣言キーワードは扱わない。
+    let Some(0) = decl_idx else {
+        return false;
+    };
+    for n in declaration_names(&line.tokens, 1) {
+        let added = add_local(m, &n);
+        if !added && m.cond_stack.is_empty() {
+            diagnostics.push(VbaDiagnostic {
+                module: module.to_string(),
+                line: line.line,
+                severity: "error",
+                code: "VBA2002",
+                message: format!("duplicate declaration: {}", n),
+            });
         }
     }
+    true
+}
 
-    // End-of-file block checks
+/// `Option Explicit` のときの、宣言されていない単純代入への警告。
+fn check_undeclared_assignment(
+    line: &LogicalLine,
+    module: &str,
+    m: &ModuleScope,
+    diagnostics: &mut Vec<VbaDiagnostic>,
+) {
+    if !m.option_explicit {
+        return;
+    }
+    let mut start = 0usize;
+    if line.tokens[0].is_word("set") || line.tokens[0].is_word("let") {
+        start = 1;
+    }
+    if start + 1 < line.tokens.len()
+        && line.tokens[start].kind == TokKind::Word
+        && line.tokens[start + 1].is_sym("=")
+    {
+        let name = norm_var(&line.tokens[start].text);
+        let known = m.vars.contains(&name)
+            || m.procedures.contains(&name)
+            || m.proc_scopes
+                .last()
+                .map(|p| p.locals.contains(&name))
+                .unwrap_or(false)
+            || m.proc_scopes
+                .last()
+                .map(|p| p.name.eq_ignore_ascii_case(&name))
+                .unwrap_or(false);
+        if !known {
+            diagnostics.push(VbaDiagnostic {
+                module: module.to_string(),
+                line: line.line,
+                severity: "warning",
+                code: "VBA1007",
+                message: format!(
+                    "variable '{}' is not declared (Option Explicit)",
+                    line.tokens[start].text
+                ),
+            });
+        }
+    }
+}
+
+/// `GoTo` / `GoSub` の飛び先を集める。
+fn collect_gotos(line: &LogicalLine, m: &mut ModuleScope) {
+    for i in 0..line.tokens.len() {
+        if (line.tokens[i].is_word("goto") || line.tokens[i].is_word("gosub"))
+            && i + 1 < line.tokens.len()
+            && line.tokens[i + 1].kind == TokKind::Word
+        {
+            if let Some(p) = current_proc_mut(m) {
+                p.gotos
+                    .push((line.line, line.tokens[i + 1].text.to_ascii_lowercase()));
+            }
+        }
+    }
+}
+
+/// ファイル末尾での未閉ブロックと GoTo 先の検査。
+fn finish_module(module: &str, m: &ModuleScope, diagnostics: &mut Vec<VbaDiagnostic>) {
     for b in m.blocks.iter().rev() {
         let label = match &b.name {
             Some(n) => format!("{} {} block is not closed", b.kind, n),
