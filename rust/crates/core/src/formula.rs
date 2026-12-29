@@ -769,320 +769,423 @@ impl FormulaBook {
             }
         }
         let flat = flatten_values(&vals);
+        call_function(&fn_name, &vals, &flat)
+    }
+}
 
-        match fn_name.as_str() {
-            "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" => {
-                let nums: Vec<f64> = flat.iter().filter_map(|v| v.to_number().ok()).collect();
-                match fn_name.as_str() {
-                    "SUM" => Ok(Value::Number(nums.iter().sum())),
-                    "AVERAGE" => {
-                        if nums.is_empty() {
-                            Ok(Value::err("#DIV/0!"))
-                        } else {
-                            Ok(Value::Number(nums.iter().sum::<f64>() / nums.len() as f64))
-                        }
-                    }
-                    "MIN" => Ok(Value::Number(if nums.is_empty() { 0.0 } else { nums.iter().cloned().fold(f64::INFINITY, f64::min) })),
-                    "MAX" => Ok(Value::Number(if nums.is_empty() { 0.0 } else { nums.iter().cloned().fold(f64::NEG_INFINITY, f64::max) })),
-                    "COUNT" => Ok(Value::Number(nums.len() as f64)),
-                    _ => Ok(Value::Number(flat.iter().filter(|v| !matches!(v, Value::Empty)).count() as f64)),
-                }
+/// 関数名から実装を振り分ける（`IF` / `IFERROR` は `eval_call` 側で先に処理する）。
+fn call_function(name: &str, vals: &[Value], flat: &[Value]) -> Result<Value, String> {
+    match name {
+        "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" => aggregate(name, flat),
+        "AND" | "OR" | "NOT" => logic(name, vals, flat),
+        "ABS" | "INT" | "SQRT" | "MOD" | "POWER" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" => {
+            numeric(name, vals)
+        }
+        "LEN" | "TRIM" | "UPPER" | "LOWER" | "VALUE" | "LEFT" | "RIGHT" | "MID"
+        | "CONCATENATE" | "SUBSTITUTE" | "REPLACE" => text(name, vals),
+        "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" => info(name, vals),
+        "ROWS" | "COLUMNS" | "INDEX" | "MATCH" | "VLOOKUP" => lookup(name, vals),
+        "DATE" | "YEAR" | "MONTH" | "DAY" => date(name, vals),
+        "TRUE" | "FALSE" | "NA" | "PI" => constant(name),
+        _ => Ok(Value::err("#UNIMPLEMENT!")),
+    }
+}
+
+fn first_arg(vals: &[Value]) -> Value {
+    vals.first().cloned().unwrap_or(Value::Empty)
+}
+
+/// `SUM` / `AVERAGE` / `MIN` / `MAX` / `COUNT` / `COUNTA`
+fn aggregate(name: &str, flat: &[Value]) -> Result<Value, String> {
+    let nums: Vec<f64> = flat.iter().filter_map(|v| v.to_number().ok()).collect();
+    Ok(match name {
+        "SUM" => Value::Number(nums.iter().sum()),
+        "AVERAGE" => {
+            if nums.is_empty() {
+                Value::err("#DIV/0!")
+            } else {
+                Value::Number(nums.iter().sum::<f64>() / nums.len() as f64)
             }
-            "AND" | "OR" => {
-                let mut any = false;
-                let mut acc = fn_name == "AND";
-                for v in &flat {
-                    if matches!(v, Value::Empty) {
-                        continue;
-                    }
-                    any = true;
-                    let b = v.to_bool()?;
-                    acc = if fn_name == "AND" { acc && b } else { acc || b };
-                }
-                if !any {
-                    return Ok(Value::err("#VALUE!"));
-                }
-                Ok(Value::Bool(acc))
+        }
+        "MIN" => Value::Number(if nums.is_empty() {
+            0.0
+        } else {
+            nums.iter().cloned().fold(f64::INFINITY, f64::min)
+        }),
+        "MAX" => Value::Number(if nums.is_empty() {
+            0.0
+        } else {
+            nums.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+        }),
+        "COUNT" => Value::Number(nums.len() as f64),
+        _ => Value::Number(
+            flat.iter()
+                .filter(|v| !matches!(v, Value::Empty))
+                .count() as f64,
+        ),
+    })
+}
+
+/// `AND` / `OR` / `NOT`
+fn logic(name: &str, vals: &[Value], flat: &[Value]) -> Result<Value, String> {
+    if name == "NOT" {
+        return Ok(Value::Bool(!first_arg(vals).to_bool()?));
+    }
+    let mut any = false;
+    let mut acc = name == "AND";
+    for v in flat {
+        if matches!(v, Value::Empty) {
+            continue;
+        }
+        any = true;
+        let b = v.to_bool()?;
+        acc = if name == "AND" { acc && b } else { acc || b };
+    }
+    if !any {
+        return Ok(Value::err("#VALUE!"));
+    }
+    Ok(Value::Bool(acc))
+}
+
+/// `ABS` / `INT` / `SQRT` / `MOD` / `POWER` / `ROUND` / `ROUNDUP` / `ROUNDDOWN`
+fn numeric(name: &str, vals: &[Value]) -> Result<Value, String> {
+    match name {
+        "ABS" => Ok(Value::Number(first_arg(vals).to_number()?.abs())),
+        "INT" => Ok(Value::Number(first_arg(vals).to_number()?.floor())),
+        "SQRT" => {
+            let x = first_arg(vals).to_number()?;
+            if x < 0.0 {
+                Ok(Value::err("#NUM!"))
+            } else {
+                Ok(Value::Number(x.sqrt()))
             }
-            "NOT" => Ok(Value::Bool(!vals.first().cloned().unwrap_or(Value::Empty).to_bool()?)),
-            "ABS" => Ok(Value::Number(vals.first().cloned().unwrap_or(Value::Empty).to_number()?.abs())),
-            "INT" => Ok(Value::Number(vals.first().cloned().unwrap_or(Value::Empty).to_number()?.floor())),
-            "SQRT" => {
-                let x = vals.first().cloned().unwrap_or(Value::Empty).to_number()?;
-                if x < 0.0 { Ok(Value::err("#NUM!")) } else { Ok(Value::Number(x.sqrt())) }
+        }
+        "MOD" | "POWER" => {
+            if vals.len() < 2 {
+                return Ok(Value::err("#VALUE!"));
             }
-            "MOD" | "POWER" => {
-                if vals.len() < 2 {
-                    return Ok(Value::err("#VALUE!"));
-                }
-                let a = vals[0].to_number()?;
-                let b = vals[1].to_number()?;
-                if fn_name == "POWER" {
-                    Ok(Value::Number(a.powf(b)))
-                } else if b == 0.0 {
-                    Ok(Value::err("#DIV/0!"))
+            let a = vals[0].to_number()?;
+            let b = vals[1].to_number()?;
+            if name == "POWER" {
+                Ok(Value::Number(a.powf(b)))
+            } else if b == 0.0 {
+                Ok(Value::err("#DIV/0!"))
+            } else {
+                Ok(Value::Number(a - b * (a / b).floor()))
+            }
+        }
+        _ => {
+            if vals.len() < 2 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let x = vals[0].to_number()?;
+            let d = vals[1].to_number()? as i32;
+            let f = 10f64.powi(d);
+            let s = x * f;
+            let r = if name == "ROUND" {
+                s.round()
+            } else if name == "ROUNDUP" {
+                if s >= 0.0 {
+                    s.ceil()
                 } else {
-                    Ok(Value::Number(a - b * (a / b).floor()))
+                    s.floor()
                 }
-            }
-            "ROUND" | "ROUNDUP" | "ROUNDDOWN" => {
-                if vals.len() < 2 {
-                    return Ok(Value::err("#VALUE!"));
-                }
-                let x = vals[0].to_number()?;
-                let d = vals[1].to_number()? as i32;
-                let f = 10f64.powi(d);
-                let s = x * f;
-                let r = if fn_name == "ROUND" {
-                    s.round()
-                } else if fn_name == "ROUNDUP" {
-                    if s >= 0.0 { s.ceil() } else { s.floor() }
-                } else if s >= 0.0 { s.floor() } else { s.ceil() };
-                Ok(Value::Number(r / f))
-            }
-            "LEN" | "TRIM" | "UPPER" | "LOWER" | "VALUE" => {
-                let s = vals.first().cloned().unwrap_or(Value::Empty).to_text();
-                match fn_name.as_str() {
-                    "LEN" => Ok(Value::Number(s.chars().count() as f64)),
-                    "TRIM" => Ok(Value::Text(s.split_whitespace().collect::<Vec<_>>().join(" "))),
-                    "UPPER" => Ok(Value::Text(s.to_uppercase())),
-                    "LOWER" => Ok(Value::Text(s.to_lowercase())),
-                    _ => s.trim().parse::<f64>().map(Value::Number).map_err(|_| "#VALUE!".to_string()),
-                }
-            }
-            "LEFT" | "RIGHT" | "MID" => {
-                let s = vals.first().cloned().unwrap_or(Value::Empty).to_text();
-                let chars: Vec<char> = s.chars().collect();
-                if fn_name == "MID" {
-                    if vals.len() < 3 {
-                        return Ok(Value::err("#VALUE!"));
-                    }
-                    let start_f = vals[1].to_number()?;
-                    let len_f = vals[2].to_number()?;
-                    if start_f < 1.0 || len_f < 0.0 {
-                        return Ok(Value::err("#VALUE!"));
-                    }
-                    let start = start_f as usize;
-                    let len = len_f as usize;
-                    let start = start - 1;
-                    let end = (start + len).min(chars.len());
-                    if start >= chars.len() {
-                        return Ok(Value::Text(String::new()));
-                    }
-                    return Ok(Value::Text(chars[start..end].iter().collect()));
-                }
-                let n = if vals.len() >= 2 { vals[1].to_number()? as usize } else { 1 };
-                if n > chars.len() {
-                    return Ok(Value::Text(s));
-                }
-                if fn_name == "LEFT" {
-                    Ok(Value::Text(chars[..n].iter().collect()))
-                } else {
-                    Ok(Value::Text(chars[chars.len() - n..].iter().collect()))
-                }
-            }
-            "CONCATENATE" => Ok(Value::Text(vals.iter().map(|v| v.to_text()).collect::<String>())),
-            "TRUE" => Ok(Value::Bool(true)),
-            "FALSE" => Ok(Value::Bool(false)),
-            "NA" => Ok(Value::err("#N/A")),
-            "PI" => Ok(Value::Number(std::f64::consts::PI)),
-            "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISERROR" | "ISNA" => {
-                let v = vals.first().cloned().unwrap_or(Value::Empty).scalar().clone();
-                Ok(Value::Bool(match fn_name.as_str() {
-                    "ISBLANK" => matches!(v, Value::Empty),
-                    "ISNUMBER" => matches!(v, Value::Number(_)),
-                    "ISTEXT" => matches!(v, Value::Text(_)),
-                    "ISERROR" => matches!(v, Value::Error(_)),
-                    _ => matches!(v, Value::Error(ref e) if e == "#N/A"),
-                }))
-            }
-            "ROWS" => {
-                let n = match vals.first() {
-                    Some(Value::Range(rows)) => rows.len(),
-                    Some(_) => 1,
-                    None => 0,
-                };
-                Ok(Value::Number(n as f64))
-            }
-            "COLUMNS" => {
-                let n = match vals.first() {
-                    Some(Value::Range(rows)) => rows.first().map(|r| r.len()).unwrap_or(0),
-                    Some(_) => 1,
-                    None => 0,
-                };
-                Ok(Value::Number(n as f64))
-            }
-            "INDEX" => {
-                if vals.len() < 2 {
-                    return Ok(Value::err("#VALUE!"));
-                }
-                let row = vals[1].to_number()? as usize;
-                let col = if vals.len() >= 3 { vals[2].to_number()? as usize } else { 1 };
-                match &vals[0] {
-                    Value::Range(rows) => {
-                        if row == 0 || col == 0 {
-                            return Ok(Value::err("#VALUE!"));
-                        }
-                        let r = match rows.get(row - 1) {
-                            Some(r) => r,
-                            None => return Ok(Value::err("#REF!")),
-                        };
-                        Ok(r.get(col - 1).cloned().unwrap_or_else(|| Value::err("#REF!")))
-                    }
-                    v if row == 1 && col == 1 => Ok(v.clone()),
-                    _ => Ok(Value::err("#REF!")),
-                }
-            }
-            "MATCH" => {
-                if vals.len() < 2 {
-                    return Ok(Value::err("#VALUE!"));
-                }
-                let lookup = vals[0].to_scalar();
-                let list = match &vals[1] {
-                    Value::Range(_) => flatten_values(std::slice::from_ref(&vals[1])),
-                    _ => vec![vals[1].clone()],
-                };
-                let match_type = if vals.len() >= 3 { vals[2].to_number()? } else { 1.0 };
-                let mut found: Option<usize> = None;
-                for (idx, v) in list.iter().enumerate() {
-                    let cmp = compare_values(v, &lookup);
-                    if cmp == 0 {
-                        found = Some(idx + 1);
-                        break;
-                    }
-                    if (match_type > 0.0 && cmp < 0) || (match_type < 0.0 && cmp > 0) {
-                        found = Some(idx + 1);
-                    }
-                }
-                match found {
-                    Some(v) => Ok(Value::Number(v as f64)),
-                    None => Ok(Value::err("#N/A")),
-                }
-            }
-            "DATE" => {
-                if vals.len() < 3 {
-                    return Ok(Value::err("#VALUE!"));
-                }
-                let y = vals[0].to_number()? as i64;
-                let m = vals[1].to_number()? as i64;
-                let d = vals[2].to_number()? as i64;
-                let (y, m) = {
-                    let mut y = y;
-                    let mut m = m;
-                    if m < 1 {
-                        let delta = (1 - m + 11) / 12;
-                        y -= delta;
-                        m += delta * 12;
-                    }
-                    let delta = (m - 1) / 12;
-                    y += delta;
-                    m -= delta * 12;
-                    (y, m)
-                };
-                let base = days_from_civil(y, m, 1) + (d - 1);
-                let serial = base - days_from_civil(1899, 12, 31);
-                let serial = if serial >= 60 { serial + 1 } else { serial };
-                Ok(Value::Number(serial as f64))
-            }
-            "YEAR" | "MONTH" | "DAY" => {
-                let serial = vals.first().cloned().unwrap_or(Value::Empty).to_number()?.floor() as i64;
-                let (y, m, d) = serial_to_ymd(serial);
-                Ok(Value::Number(match fn_name.as_str() {
-                    "YEAR" => y,
-                    "MONTH" => m,
-                    _ => d,
-                } as f64))
-            }
-            "SUBSTITUTE" => {
-                if vals.len() < 3 {
-                    return Ok(Value::err("#VALUE!"));
-                }
-                let text = vals[0].to_text();
-                let old = vals[1].to_text();
-                let new = vals[2].to_text();
-                if old.is_empty() {
-                    return Ok(Value::Text(text));
-                }
-                if vals.len() >= 4 {
-                    let nth = vals[3].to_number()? as usize;
-                    if nth == 0 {
-                        return Ok(Value::err("#VALUE!"));
-                    }
-                    let mut out = String::new();
-                    let mut rest = text.as_str();
-                    let mut seen = 0usize;
-                    while let Some(pos) = rest.find(&old) {
-                        if seen + 1 == nth {
-                            out.push_str(&rest[..pos]);
-                            out.push_str(&new);
-                            out.push_str(&rest[pos + old.len()..]);
-                            return Ok(Value::Text(out));
-                        }
-                        out.push_str(&rest[..pos + old.len()]);
-                        rest = &rest[pos + old.len()..];
-                        seen += 1;
-                    }
-                    return Ok(Value::Text(text));
-                }
-                Ok(Value::Text(text.replace(&old, &new)))
-            }
-            "REPLACE" => {
-                if vals.len() < 4 {
-                    return Ok(Value::err("#VALUE!"));
-                }
-                let chars: Vec<char> = vals[0].to_text().chars().collect();
-                let start_f = vals[1].to_number()?;
-                let count_f = vals[2].to_number()?;
-                let new = vals[3].to_text();
-                if start_f < 1.0 || count_f < 0.0 {
-                    return Ok(Value::err("#VALUE!"));
-                }
-                let start = (start_f as usize).saturating_sub(1);
-                let count = count_f as usize;
-                let mut out = String::new();
-                if start < chars.len() {
-                    out.extend(chars[..start].iter());
-                    out.push_str(&new);
-                    let end = (start + count).min(chars.len());
-                    out.extend(chars[end..].iter());
-                } else {
-                    out.extend(chars.iter());
-                    out.push_str(&new);
-                }
-                Ok(Value::Text(out))
-            }
-            "VLOOKUP" => {
-                if vals.len() < 4 {
-                    return Ok(Value::err("#VALUE!"));
-                }
-                let lookup = vals[0].to_scalar();
-                let table = match &vals[1] {
-                    Value::Range(rows) => rows,
-                    _ => return Ok(Value::err("#VALUE!")),
-                };
-                let col_index = vals[2].to_number()? as usize;
-                let approx = vals[3].to_bool()?;
-                if col_index == 0 || table.iter().any(|r| col_index > r.len()) {
-                    return Ok(Value::err("#REF!"));
-                }
-                let mut found: Option<Value> = None;
-                for row in table {
-                    if row.is_empty() {
-                        continue;
-                    }
-                    if compare_values(&row[0], &lookup) == 0 {
-                        found = Some(row[col_index - 1].clone());
-                        break;
-                    }
-                    if approx && compare_values(&row[0], &lookup) < 0 {
-                        found = Some(row[col_index - 1].clone());
-                    }
-                }
-                found.ok_or_else(|| "#N/A".to_string()).map(Ok).unwrap_or_else(|e| Ok(Value::err(&e)))
-            }
-            _ => Ok(Value::err("#UNIMPLEMENT!")),
+            } else if s >= 0.0 {
+                s.floor()
+            } else {
+                s.ceil()
+            };
+            Ok(Value::Number(r / f))
         }
     }
+}
+
+/// `LEN` / `TRIM` / `UPPER` / `LOWER` / `VALUE` / `LEFT` / `RIGHT` / `MID` /
+/// `CONCATENATE` / `SUBSTITUTE` / `REPLACE`
+fn text(name: &str, vals: &[Value]) -> Result<Value, String> {
+    match name {
+        "CONCATENATE" => Ok(Value::Text(vals.iter().map(|v| v.to_text()).collect())),
+        "LEN" | "TRIM" | "UPPER" | "LOWER" | "VALUE" => {
+            let s = first_arg(vals).to_text();
+            match name {
+                "LEN" => Ok(Value::Number(s.chars().count() as f64)),
+                "TRIM" => Ok(Value::Text(
+                    s.split_whitespace().collect::<Vec<_>>().join(" "),
+                )),
+                "UPPER" => Ok(Value::Text(s.to_uppercase())),
+                "LOWER" => Ok(Value::Text(s.to_lowercase())),
+                _ => s
+                    .trim()
+                    .parse::<f64>()
+                    .map(Value::Number)
+                    .map_err(|_| "#VALUE!".to_string()),
+            }
+        }
+        "LEFT" | "RIGHT" | "MID" => {
+            let s = first_arg(vals).to_text();
+            let chars: Vec<char> = s.chars().collect();
+            if name == "MID" {
+                if vals.len() < 3 {
+                    return Ok(Value::err("#VALUE!"));
+                }
+                let start_f = vals[1].to_number()?;
+                let len_f = vals[2].to_number()?;
+                if start_f < 1.0 || len_f < 0.0 {
+                    return Ok(Value::err("#VALUE!"));
+                }
+                let start = start_f as usize - 1;
+                let len = len_f as usize;
+                let end = (start + len).min(chars.len());
+                if start >= chars.len() {
+                    return Ok(Value::Text(String::new()));
+                }
+                return Ok(Value::Text(chars[start..end].iter().collect()));
+            }
+            let n = if vals.len() >= 2 {
+                vals[1].to_number()? as usize
+            } else {
+                1
+            };
+            if n > chars.len() {
+                return Ok(Value::Text(s));
+            }
+            if name == "LEFT" {
+                Ok(Value::Text(chars[..n].iter().collect()))
+            } else {
+                Ok(Value::Text(chars[chars.len() - n..].iter().collect()))
+            }
+        }
+        "SUBSTITUTE" => {
+            if vals.len() < 3 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let text = vals[0].to_text();
+            let old = vals[1].to_text();
+            let new = vals[2].to_text();
+            if old.is_empty() {
+                return Ok(Value::Text(text));
+            }
+            if vals.len() >= 4 {
+                let nth = vals[3].to_number()? as usize;
+                if nth == 0 {
+                    return Ok(Value::err("#VALUE!"));
+                }
+                let mut out = String::new();
+                let mut rest = text.as_str();
+                let mut seen = 0usize;
+                while let Some(pos) = rest.find(&old) {
+                    if seen + 1 == nth {
+                        out.push_str(&rest[..pos]);
+                        out.push_str(&new);
+                        out.push_str(&rest[pos + old.len()..]);
+                        return Ok(Value::Text(out));
+                    }
+                    out.push_str(&rest[..pos + old.len()]);
+                    rest = &rest[pos + old.len()..];
+                    seen += 1;
+                }
+                return Ok(Value::Text(text));
+            }
+            Ok(Value::Text(text.replace(&old, &new)))
+        }
+        _ => {
+            // REPLACE
+            if vals.len() < 4 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let chars: Vec<char> = vals[0].to_text().chars().collect();
+            let start_f = vals[1].to_number()?;
+            let count_f = vals[2].to_number()?;
+            let new = vals[3].to_text();
+            if start_f < 1.0 || count_f < 0.0 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let start = (start_f as usize).saturating_sub(1);
+            let count = count_f as usize;
+            let mut out = String::new();
+            if start < chars.len() {
+                out.extend(chars[..start].iter());
+                out.push_str(&new);
+                let end = (start + count).min(chars.len());
+                out.extend(chars[end..].iter());
+            } else {
+                out.extend(chars.iter());
+                out.push_str(&new);
+            }
+            Ok(Value::Text(out))
+        }
+    }
+}
+
+/// `ISBLANK` / `ISNUMBER` / `ISTEXT` / `ISERROR` / `ISNA`
+fn info(name: &str, vals: &[Value]) -> Result<Value, String> {
+    let v = first_arg(vals).scalar().clone();
+    Ok(Value::Bool(match name {
+        "ISBLANK" => matches!(v, Value::Empty),
+        "ISNUMBER" => matches!(v, Value::Number(_)),
+        "ISTEXT" => matches!(v, Value::Text(_)),
+        "ISERROR" => matches!(v, Value::Error(_)),
+        _ => matches!(v, Value::Error(ref e) if e == "#N/A"),
+    }))
+}
+
+/// `ROWS` / `COLUMNS` / `INDEX` / `MATCH` / `VLOOKUP`
+fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
+    match name {
+        "ROWS" => {
+            let n = match vals.first() {
+                Some(Value::Range(rows)) => rows.len(),
+                Some(_) => 1,
+                None => 0,
+            };
+            Ok(Value::Number(n as f64))
+        }
+        "COLUMNS" => {
+            let n = match vals.first() {
+                Some(Value::Range(rows)) => rows.first().map(|r| r.len()).unwrap_or(0),
+                Some(_) => 1,
+                None => 0,
+            };
+            Ok(Value::Number(n as f64))
+        }
+        "INDEX" => {
+            if vals.len() < 2 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let row = vals[1].to_number()? as usize;
+            let col = if vals.len() >= 3 {
+                vals[2].to_number()? as usize
+            } else {
+                1
+            };
+            match &vals[0] {
+                Value::Range(rows) => {
+                    if row == 0 || col == 0 {
+                        return Ok(Value::err("#VALUE!"));
+                    }
+                    let r = match rows.get(row - 1) {
+                        Some(r) => r,
+                        None => return Ok(Value::err("#REF!")),
+                    };
+                    Ok(r.get(col - 1)
+                        .cloned()
+                        .unwrap_or_else(|| Value::err("#REF!")))
+                }
+                v if row == 1 && col == 1 => Ok(v.clone()),
+                _ => Ok(Value::err("#REF!")),
+            }
+        }
+        "MATCH" => {
+            if vals.len() < 2 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let lookup = vals[0].to_scalar();
+            let list = match &vals[1] {
+                Value::Range(_) => flatten_values(std::slice::from_ref(&vals[1])),
+                _ => vec![vals[1].clone()],
+            };
+            let match_type = if vals.len() >= 3 {
+                vals[2].to_number()?
+            } else {
+                1.0
+            };
+            let mut found: Option<usize> = None;
+            for (idx, v) in list.iter().enumerate() {
+                let cmp = compare_values(v, &lookup);
+                if cmp == 0 {
+                    found = Some(idx + 1);
+                    break;
+                }
+                if (match_type > 0.0 && cmp < 0) || (match_type < 0.0 && cmp > 0) {
+                    found = Some(idx + 1);
+                }
+            }
+            match found {
+                Some(v) => Ok(Value::Number(v as f64)),
+                None => Ok(Value::err("#N/A")),
+            }
+        }
+        _ => {
+            // VLOOKUP
+            if vals.len() < 4 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let lookup = vals[0].to_scalar();
+            let table = match &vals[1] {
+                Value::Range(rows) => rows,
+                _ => return Ok(Value::err("#VALUE!")),
+            };
+            let col_index = vals[2].to_number()? as usize;
+            let approx = vals[3].to_bool()?;
+            if col_index == 0 || table.iter().any(|r| col_index > r.len()) {
+                return Ok(Value::err("#REF!"));
+            }
+            let mut found: Option<Value> = None;
+            for row in table {
+                if row.is_empty() {
+                    continue;
+                }
+                if compare_values(&row[0], &lookup) == 0 {
+                    found = Some(row[col_index - 1].clone());
+                    break;
+                }
+                if approx && compare_values(&row[0], &lookup) < 0 {
+                    found = Some(row[col_index - 1].clone());
+                }
+            }
+            Ok(found.unwrap_or_else(|| Value::err("#N/A")))
+        }
+    }
+}
+
+/// `DATE` / `YEAR` / `MONTH` / `DAY`
+fn date(name: &str, vals: &[Value]) -> Result<Value, String> {
+    match name {
+        "DATE" => {
+            if vals.len() < 3 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let y = vals[0].to_number()? as i64;
+            let m = vals[1].to_number()? as i64;
+            let d = vals[2].to_number()? as i64;
+            let (y, m) = {
+                let mut y = y;
+                let mut m = m;
+                if m < 1 {
+                    let delta = (1 - m + 11) / 12;
+                    y -= delta;
+                    m += delta * 12;
+                }
+                let delta = (m - 1) / 12;
+                y += delta;
+                m -= delta * 12;
+                (y, m)
+            };
+            let base = days_from_civil(y, m, 1) + (d - 1);
+            let serial = base - days_from_civil(1899, 12, 31);
+            let serial = if serial >= 60 { serial + 1 } else { serial };
+            Ok(Value::Number(serial as f64))
+        }
+        _ => {
+            let serial = first_arg(vals).to_number()?.floor() as i64;
+            let (y, m, d) = serial_to_ymd(serial);
+            Ok(Value::Number(match name {
+                "YEAR" => y,
+                "MONTH" => m,
+                _ => d,
+            } as f64))
+        }
+    }
+}
+
+/// `TRUE` / `FALSE` / `NA` / `PI`
+fn constant(name: &str) -> Result<Value, String> {
+    Ok(match name {
+        "TRUE" => Value::Bool(true),
+        "FALSE" => Value::Bool(false),
+        "NA" => Value::err("#N/A"),
+        _ => Value::Number(std::f64::consts::PI),
+    })
 }
 
 impl Value {
