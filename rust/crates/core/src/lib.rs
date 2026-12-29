@@ -1,9 +1,11 @@
 use calamine::{open_workbook_auto_from_rs, Data, Reader, SheetType, SheetVisible};
 use std::fmt::Write as FmtWrite;
 
+use crate::cellref::{cell_ref, column_name, parse_a1, parse_col};
 use crate::json::Json;
 
 pub mod formula;
+mod cellref;
 mod json;
 pub mod vba;
 pub mod vba_lint;
@@ -590,20 +592,6 @@ fn code_fence(code: &str) -> String {
     fence
 }
 
-fn cell_ref(row: u32, col: u32) -> String {
-    format!("{}{}", column_name(col as usize + 1), row + 1)
-}
-
-fn column_name(mut n: usize) -> String {
-    let mut s = String::new();
-    while n > 0 {
-        let r = (n - 1) % 26;
-        s.insert(0, (b'A' + r as u8) as char);
-        n = (n - 1) / 26;
-    }
-    s
-}
-
 fn parse_range_spec(
     spec: &str,
     defined_names: &[(String, String)],
@@ -644,41 +632,6 @@ fn parse_range_spec(
         (r1, c1)
     };
     Some((r1, c1, r2, c2))
-}
-
-fn parse_a1(s: &str) -> Option<(u32, u32)> {
-    let s = s.trim();
-    let mut col = 0u32;
-    let mut i = 0usize;
-    while i < s.len() && s.as_bytes()[i].is_ascii_alphabetic() {
-        let c = s.as_bytes()[i].to_ascii_uppercase();
-        col = col * 26 + (c - b'A' + 1) as u32;
-        i += 1;
-    }
-    if col == 0 || i == s.len() {
-        return None;
-    }
-    let row: u32 = s[i..].parse().ok()?;
-    if row == 0 {
-        return None;
-    }
-    Some((row, col))
-}
-
-fn parse_col(s: &str) -> Option<u32> {
-    let s = s.trim();
-    let mut col = 0u32;
-    for b in s.as_bytes() {
-        if !b.is_ascii_alphabetic() {
-            return None;
-        }
-        col = col * 26 + (b.to_ascii_uppercase() - b'A' + 1) as u32;
-    }
-    if col == 0 {
-        None
-    } else {
-        Some(col)
-    }
 }
 
 fn data_json(v: Option<&Data>) -> Json {

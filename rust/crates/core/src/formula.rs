@@ -1,4 +1,6 @@
 use calamine::{open_workbook_auto_from_rs, Data, Reader};
+
+use crate::cellref::{parse_a1, parse_col};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
@@ -469,50 +471,6 @@ impl Parser {
         }
         Ok(Node::Ref(RefNode { sheet, r1, c1, r2: r1, c2: c1 }))
     }
-}
-
-fn parse_a1(s: &str) -> Option<(u32, u32)> {
-    let mut t = s.trim();
-    if t.starts_with('$') {
-        t = &t[1..];
-    }
-    let mut col = 0u32;
-    let mut i = 0usize;
-    let b = t.as_bytes();
-    while i < b.len() && b[i].is_ascii_alphabetic() {
-        col = col * 26 + (b[i].to_ascii_uppercase() - b'A' + 1) as u32;
-        i += 1;
-    }
-    if col == 0 || i == b.len() {
-        return None;
-    }
-    if b[i] == b'$' {
-        i += 1;
-    }
-    let start = i;
-    while i < b.len() && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == start || i != b.len() {
-        return None;
-    }
-    let row: u32 = t[start..].parse().ok()?;
-    if row == 0 {
-        return None;
-    }
-    Some((row, col))
-}
-
-fn parse_col(s: &str) -> Option<u32> {
-    let t = s.trim().trim_start_matches('$');
-    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return None;
-    }
-    let mut col = 0u32;
-    for b in t.bytes() {
-        col = col * 26 + (b.to_ascii_uppercase() - b'A' + 1) as u32;
-    }
-    Some(col)
 }
 
 #[derive(Clone)]
