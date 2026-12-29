@@ -1281,7 +1281,7 @@ impl FormulaBook {
             return Ok(v);
         }
         if fn_name == "IFS" {
-            if args.len() < 2 || args.len() % 2 != 0 {
+            if args.len() < 2 || !args.len().is_multiple_of(2) {
                 return Ok(Value::err("#VALUE!"));
             }
             for pair in args.chunks(2) {
@@ -1846,13 +1846,13 @@ fn conditional(
             (Some(sum_range), vec![(&vals[0], &vals[1])])
         }
         "COUNTIFS" => {
-            if vals.len() < 2 || vals.len() % 2 != 0 {
+            if vals.len() < 2 || !vals.len().is_multiple_of(2) {
                 return Ok(Value::err("#VALUE!"));
             }
             (None, vals.chunks(2).map(|c| (&c[0], &c[1])).collect())
         }
         _ => {
-            if vals.len() < 3 || (vals.len() - 1) % 2 != 0 {
+            if vals.len() < 3 || !(vals.len() - 1).is_multiple_of(2) {
                 return Ok(Value::err("#VALUE!"));
             }
             (
@@ -2062,24 +2062,30 @@ fn split_format_sections(fmt: &str) -> Vec<String> {
 
 /// 書式から引用符とエスケープを外す（リテラル部分の取り出し）。
 fn unquote(fmt: &str) -> String {
+    let chars: Vec<char> = fmt.chars().collect();
     let mut out = String::new();
-    let mut chars = fmt.chars();
-    while let Some(c) = chars.next() {
-        match c {
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
             '"' => {
-                while let Some(x) = chars.next() {
-                    if x == '"' {
-                        break;
-                    }
-                    out.push(x);
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    out.push(chars[i]);
+                    i += 1;
                 }
+                i += 1;
             }
             '\\' => {
-                if let Some(x) = chars.next() {
-                    out.push(x);
+                i += 1;
+                if i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
                 }
             }
-            _ => out.push(c),
+            c => {
+                out.push(c);
+                i += 1;
+            }
         }
     }
     out
@@ -2160,7 +2166,7 @@ fn format_date(serial: f64, fmt: &str) -> String {
             }
             'y' | 'Y' => {
                 let mut n = 0;
-                while i < chars.len() && chars[i].to_ascii_lowercase() == 'y' {
+                while i < chars.len() && matches!(chars[i], 'y' | 'Y') {
                     n += 1;
                     i += 1;
                 }
@@ -2173,11 +2179,11 @@ fn format_date(serial: f64, fmt: &str) -> String {
             }
             'm' | 'M' => {
                 let mut n = 0;
-                while i < chars.len() && chars[i].to_ascii_lowercase() == 'm' {
+                while i < chars.len() && matches!(chars[i], 'm' | 'M') {
                     n += 1;
                     i += 1;
                 }
-                let next_is_s = i < chars.len() && chars[i].to_ascii_lowercase() == 's';
+                let next_is_s = i < chars.len() && matches!(chars[i], 's' | 'S');
                 let minute = after_hour || next_is_s;
                 let v = if minute { mi } else { mo };
                 if n >= 2 {
@@ -2189,7 +2195,7 @@ fn format_date(serial: f64, fmt: &str) -> String {
             }
             'd' | 'D' => {
                 let mut n = 0;
-                while i < chars.len() && chars[i].to_ascii_lowercase() == 'd' {
+                while i < chars.len() && matches!(chars[i], 'd' | 'D') {
                     n += 1;
                     i += 1;
                 }
@@ -2202,7 +2208,7 @@ fn format_date(serial: f64, fmt: &str) -> String {
             }
             'h' | 'H' => {
                 let mut n = 0;
-                while i < chars.len() && chars[i].to_ascii_lowercase() == 'h' {
+                while i < chars.len() && matches!(chars[i], 'h' | 'H') {
                     n += 1;
                     i += 1;
                 }
@@ -2215,7 +2221,7 @@ fn format_date(serial: f64, fmt: &str) -> String {
             }
             's' | 'S' => {
                 let mut n = 0;
-                while i < chars.len() && chars[i].to_ascii_lowercase() == 's' {
+                while i < chars.len() && matches!(chars[i], 's' | 'S') {
                     n += 1;
                     i += 1;
                 }
@@ -2243,7 +2249,7 @@ fn group_thousands(int_part: &str) -> String {
     let mut out = String::new();
     let len = int_part.len();
     for (i, c) in int_part.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
