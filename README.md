@@ -226,6 +226,12 @@ cargo test --workspace --manifest-path rust/Cargo.toml
 
 `crates/core` の単体テストは `tests/fixtures/` の Excel ファイルを使用します。
 
+`tests/golden/` には各 fixture の Markdown / JSON 出力のスナップショットがあります。出力を意図的に変えた場合は次のコマンドで更新します。
+
+```bash
+UPDATE_GOLDEN=1 cargo test --manifest-path rust/Cargo.toml -p xls2llm-core --test golden
+```
+
 `samples/` に 20,000 行 × 30 列のサンプルがあります。
 
 ## リポジトリ構成

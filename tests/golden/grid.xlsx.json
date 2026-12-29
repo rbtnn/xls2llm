@@ -1,0 +1,1 @@
+{"definedNames":[],"formControls":[],"format":"xls2llm-workbook/v1","hasVba":false,"sheets":[{"formulas":[],"name":"Grid","range":"A1:C3","rows":[["A1","B1",1234.5],["A2",null,"C2"],[null,"B3",null]],"type":"WorkSheet","visibility":"Visible"}],"vba":{"codePage":null,"diagnostics":[],"modules":[],"projectName":null,"references":[]},"warnings":[]}

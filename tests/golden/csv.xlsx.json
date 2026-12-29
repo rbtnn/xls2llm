@@ -1,0 +1,1 @@
+{"definedNames":[],"formControls":[],"format":"xls2llm-workbook/v1","hasVba":false,"sheets":[{"formulas":[],"name":"CSV","range":"A1:A6","rows":[["a,b\"c"],["line1\nline2"],[1234.5],["02"],[2.0],[2.0]],"type":"WorkSheet","visibility":"Visible"}],"vba":{"codePage":null,"diagnostics":[],"modules":[],"projectName":null,"references":[]},"warnings":[]}
