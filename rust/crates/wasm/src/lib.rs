@@ -4,6 +4,7 @@ use xls2llm_core::json::Json;
 use xls2llm_core::xls_forms::read_xls_form_controls_bytes;
 use xls2llm_core::{form_control_json, parse_workbook_json, render_workbook, Options};
 
+/// 32 ビットのポインタと 32 ビットの長さを 1 つの u64 に詰める（wasm32 専用の ABI）。
 fn pack_string(s: String) -> u64 {
     let mut bytes = s.into_bytes().into_boxed_slice();
     let len = bytes.len();
@@ -18,9 +19,7 @@ fn error_json(message: &str) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn xls2llm_alloc(len: usize) -> *mut u8 {
-    let mut v = vec![0u8; len];
-    let boxed = v.as_mut_slice().to_vec().into_boxed_slice();
-    Box::into_raw(boxed) as *mut u8
+    Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8
 }
 
 /// # Safety
@@ -41,12 +40,14 @@ pub unsafe extern "C" fn xls2llm_free_result(ptr: *mut u8, len: usize) {
     xls2llm_free(ptr, len);
 }
 
-fn input_slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+/// # Safety
+/// `ptr` は `len` バイト以上の読み取り可能な領域を指し、返すスライスの生存期間中
+/// 有効で、他の可変参照と重ならないこと（`len == 0` なら NULL でもよい）。
+unsafe fn input_slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if len == 0 || ptr.is_null() {
         &[]
     } else {
-        // SAFETY: 呼び出し側が `len` バイト以上の読み取り可能な領域を渡す契約。
-        unsafe { slice::from_raw_parts(ptr, len) }
+        slice::from_raw_parts(ptr, len)
     }
 }
 
@@ -54,7 +55,7 @@ fn input_slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 /// `ptr` は `len` バイト以上の読み取り可能な領域を指すこと（`len == 0` なら NULL でもよい）。
 #[no_mangle]
 pub unsafe extern "C" fn xls2llm_render_markdown(ptr: *const u8, len: usize) -> u64 {
-    let data = input_slice(ptr, len);
+    let data = unsafe { input_slice(ptr, len) };
     match render_workbook(data, "", &Options::default()) {
         Ok(md) => pack_string(md),
         Err(e) => error_json(&e.to_string()),
@@ -65,7 +66,7 @@ pub unsafe extern "C" fn xls2llm_render_markdown(ptr: *const u8, len: usize) -> 
 /// `ptr` は `len` バイト以上の読み取り可能な領域を指すこと（`len == 0` なら NULL でもよい）。
 #[no_mangle]
 pub unsafe extern "C" fn xls2llm_read_form_controls(ptr: *const u8, len: usize) -> u64 {
-    let data = input_slice(ptr, len);
+    let data = unsafe { input_slice(ptr, len) };
     match read_xls_form_controls_bytes(data) {
         Ok(controls) => {
             let items: Vec<Json> = controls.iter().map(form_control_json).collect();
@@ -79,7 +80,7 @@ pub unsafe extern "C" fn xls2llm_read_form_controls(ptr: *const u8, len: usize) 
 /// `ptr` は `len` バイト以上の読み取り可能な領域を指すこと（`len == 0` なら NULL でもよい）。
 #[no_mangle]
 pub unsafe extern "C" fn xls2llm_parse_workbook(ptr: *const u8, len: usize) -> u64 {
-    let data = input_slice(ptr, len);
+    let data = unsafe { input_slice(ptr, len) };
     match parse_workbook_json(data) {
         Ok(json) => pack_string(json),
         Err(e) => error_json(&e.to_string()),
@@ -97,16 +98,16 @@ pub unsafe extern "C" fn xls2llm_eval_formula(
     expr_ptr: *const u8,
     expr_len: usize,
 ) -> u64 {
-    let data = input_slice(ptr, len);
+    let data = unsafe { input_slice(ptr, len) };
     let sheet = if sheet_len == 0 || sheet_ptr.is_null() {
         None
     } else {
-        std::str::from_utf8(input_slice(sheet_ptr, sheet_len)).ok()
+        std::str::from_utf8(unsafe { input_slice(sheet_ptr, sheet_len) }).ok()
     };
     let expr = if expr_len == 0 || expr_ptr.is_null() {
         ""
     } else {
-        match std::str::from_utf8(input_slice(expr_ptr, expr_len)) {
+        match std::str::from_utf8(unsafe { input_slice(expr_ptr, expr_len) }) {
             Ok(v) => v,
             Err(_) => {
                 return pack_string(

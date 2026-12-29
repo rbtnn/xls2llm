@@ -19,6 +19,9 @@ mod zipread;
 pub const DEFAULT_MAX_ROWS: usize = 500;
 pub const DEFAULT_MAX_COLS: usize = 100;
 
+/// JSON 出力で 1 シートに展開するセル数の上限。
+const MAX_JSON_CELLS: u64 = 2_000_000;
+
 pub struct Options {
     pub sheet: Option<String>,
     pub range: Option<String>,
@@ -80,12 +83,26 @@ pub fn render_workbook(bytes: &[u8], file_name: &str, opts: &Options) -> Result<
     );
     let _ = writeln!(&mut out);
 
-    let mut warnings = data.warnings.clone();
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(e) = &data.vba.error {
+        warnings.push(format!("VBA project could not be read: {}", e));
+    }
+    if let Some(e) = &data.vba.meta_error {
+        warnings.push(format!("VBA metadata could not be read: {}", e));
+    }
+    if let Some(e) = &data.form_controls_error {
+        warnings.push(format!("XLS form controls could not be read: {}", e));
+    }
 
     for sheet in &data.sheets {
         let content = match sheet.content.as_ref() {
             Some(content) => content,
-            None => continue,
+            None => {
+                if let Some(e) = &sheet.read_error {
+                    warnings.push(format!("Sheet `{}` could not be read: {}", sheet.name, e));
+                }
+                continue;
+            }
         };
         let range = &content.range;
         let formulas = if opts.include_formulas {
@@ -579,13 +596,26 @@ pub fn form_control_json(c: &xls_forms::XlsFormControl) -> Json {
 /// worksheet view. Formulas and form controls are exposed separately.
 pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Error> {
     let data = load_workbook(bytes, None, true)?;
-    let mut warnings = data.warnings;
+    // 警告の順序は従来どおり（フォームコントロール → VBA メタデータ → VBA 本体 → シート）。
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(e) = &data.form_controls_error {
+        warnings.push(format!("XLS form controls could not be read: {}", e));
+    }
+    if let Some(e) = &data.vba.meta_error {
+        warnings.push(format!("VBA metadata could not be read: {}", e));
+    }
+    if let Some(e) = &data.vba.error {
+        warnings.push(format!("VBA project could not be read: {}", e));
+    }
 
     let mut sheets: Vec<Json> = Vec::new();
     for sheet in &data.sheets {
         let content = match sheet.content.as_ref() {
             Some(content) => content,
             None => {
+                if let Some(e) = &sheet.read_error {
+                    warnings.push(format!("Sheet `{}` could not be read: {}", sheet.name, e));
+                }
                 sheets.push(Json::object(vec![
                     ("name", Json::str(sheet.name.clone())),
                     ("type", Json::str(sheet.kind.clone())),
@@ -602,6 +632,15 @@ pub fn parse_workbook_json(bytes: &[u8]) -> Result<String, Error> {
         let mut formulas: Vec<Json> = Vec::new();
         let range_ref = match content.bounds {
             Some((s, e)) => {
+                // 右下に数式だけのセルがあるだけで A1 から矩形全体を展開するため、
+                // セル数が上限を超えるシートは明示エラーにする。
+                let cells = (e.0 as u64 + 1).saturating_mul(e.1 as u64 + 1);
+                if cells > MAX_JSON_CELLS {
+                    return Err(Error::TooLarge(format!(
+                        "sheet `{}` expands to {} cells (limit {})",
+                        sheet.name, cells, MAX_JSON_CELLS
+                    )));
+                }
                 for r in 0..=e.0 {
                     let mut row = Vec::with_capacity(e.1 as usize + 1);
                     for c in 0..=e.1 {

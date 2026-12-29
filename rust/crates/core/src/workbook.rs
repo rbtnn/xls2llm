@@ -47,8 +47,10 @@ pub(crate) struct SheetData {
     pub kind: String,
     /// calamine の `SheetVisible` のデバッグ表記（`Visible` など）。
     pub visibility: String,
-    /// 読み込みに失敗したシートは `None`（理由は `warnings` に入る）。
+    /// 読み込みに失敗したシートは `None`。
     pub content: Option<SheetContent>,
+    /// 読み込みに失敗した理由（出力側で警告にする）。
+    pub read_error: Option<String>,
 }
 
 pub(crate) struct VbaModule {
@@ -64,6 +66,10 @@ pub(crate) struct VbaData {
     pub references: Vec<(String, String, String)>,
     pub modules: Vec<VbaModule>,
     pub diagnostics: Vec<VbaDiagnostic>,
+    /// VBA プロジェクト本体を読めなかった理由。
+    pub error: Option<String>,
+    /// VBA メタデータ（dir ストリーム）を読めなかった理由。
+    pub meta_error: Option<String>,
 }
 
 pub(crate) struct WorkbookData {
@@ -73,13 +79,17 @@ pub(crate) struct WorkbookData {
     pub defined_names: Vec<(String, String)>,
     pub vba: VbaData,
     pub form_controls: Vec<XlsFormControl>,
-    pub warnings: Vec<String>,
+    /// フォームコントロールを読めなかった理由。
+    pub form_controls_error: Option<String>,
 }
 
 /// ブックを読み、`selected` があればそのシートだけを `sheets` に入れる。
 ///
 /// `include_vba` が false のときは VBA プロジェクトの中身を読まない
 /// （`has_vba` とメタデータだけは取得する）。
+///
+/// 数式は `--no-formulas` でも表示範囲の計算に使うため常に読む（数式だけの
+/// セルも従来どおりグリッドの範囲に含める）。
 pub(crate) fn load_workbook(
     bytes: &[u8],
     selected: Option<&str>,
@@ -108,20 +118,20 @@ pub(crate) fn load_workbook(
         None => all_sheet_names.clone(),
     };
 
-    let mut warnings: Vec<String> = Vec::new();
-
-    let mut vba_meta_warning: Option<String> = None;
+    let mut vba_meta_error: Option<String> = None;
     let vba_meta = match vba::read_vba_metadata(bytes) {
         Ok(v) => v,
         Err(e) => {
-            vba_meta_warning = Some(e);
+            vba_meta_error = Some(e);
             None
         }
     };
     let vba_result = wb.vba_project();
-    let has_vba = matches!(vba_result, Ok(Some(_))) || vba_meta.is_some();
+    // 壊れた VBA プロジェクトでも「VBA あり」として扱う（旧来の挙動に合わせる）。
+    let has_vba = !matches!(vba_result, Ok(None)) || vba_meta.is_some();
     let mut references: Vec<(String, String, String)> = Vec::new();
     let mut modules: Vec<VbaModule> = Vec::new();
+    let mut vba_error: Option<String> = None;
     if include_vba {
         match vba_result {
             Ok(Some(project)) => {
@@ -148,18 +158,16 @@ pub(crate) fn load_workbook(
                 }
             }
             Ok(None) => {}
-            Err(e) => warnings.push(format!("VBA project could not be read: {}", e)),
+            Err(e) => vba_error = Some(e.to_string()),
         }
     }
-    if let Some(ref e) = vba_meta_warning {
-        warnings.push(format!("VBA metadata could not be read: {}", e));
-    }
 
+    let mut form_controls_error: Option<String> = None;
     let form_controls = if xls_forms::is_xls_cfb_bytes(bytes) {
         match xls_forms::read_xls_form_controls_bytes(bytes) {
             Ok(v) => v,
             Err(e) => {
-                warnings.push(format!("XLS form controls could not be read: {}", e));
+                form_controls_error = Some(e);
                 Vec::new()
             }
         }
@@ -177,12 +185,12 @@ pub(crate) fn load_workbook(
         let range = match wb.worksheet_range(&name) {
             Ok(range) => range,
             Err(e) => {
-                warnings.push(format!("Sheet `{}` could not be read: {}", name, e));
                 sheets.push(SheetData {
                     name,
                     kind,
                     visibility,
                     content: None,
+                    read_error: Some(e.to_string()),
                 });
                 continue;
             }
@@ -198,6 +206,7 @@ pub(crate) fn load_workbook(
                 formulas,
                 bounds,
             }),
+            read_error: None,
         });
     }
 
@@ -217,8 +226,10 @@ pub(crate) fn load_workbook(
             references,
             modules,
             diagnostics,
+            error: vba_error,
+            meta_error: vba_meta_error,
         },
         form_controls,
-        warnings,
+        form_controls_error,
     })
 }

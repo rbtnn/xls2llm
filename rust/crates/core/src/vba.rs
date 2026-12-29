@@ -281,7 +281,7 @@ fn parse_dir(raw: &[u8]) -> Result<VbaProjectMeta, String> {
 
 fn project_from_cfb(data: &[u8]) -> Result<VbaProjectMeta, String> {
     let mut cfb = cfb_open(data)?;
-    let dir_compressed = cfb_stream(&mut cfb, &["/VBA/dir", "/dir"])?;
+    let dir_compressed = cfb_stream(&mut cfb, &["/VBA/dir", "/_VBA_PROJECT_CUR/VBA/dir", "/dir"])?;
     let dir_raw = decompress(&dir_compressed)?;
     parse_dir(&dir_raw)
 }

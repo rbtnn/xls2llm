@@ -11,6 +11,8 @@ pub enum Error {
     Workbook(calamine::Error),
     /// 数式を評価できない（`#VALUE!` などの Excel エラーや構文エラー）。
     Formula(String),
+    /// 出力が大きすぎる（セル展開数の上限超過など）。
+    TooLarge(String),
 }
 
 impl fmt::Display for Error {
@@ -19,6 +21,7 @@ impl fmt::Display for Error {
             Error::SheetNotFound(name) => write!(f, "sheet not found: {}", name),
             Error::Workbook(e) => write!(f, "{}", e),
             Error::Formula(message) => write!(f, "{}", message),
+            Error::TooLarge(message) => write!(f, "{}", message),
         }
     }
 }

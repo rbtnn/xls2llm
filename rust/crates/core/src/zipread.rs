@@ -66,6 +66,7 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
 struct Directory {
     entries: u64,
     offset: u64,
+    size: u64,
 }
 
 fn read_directory(data: &[u8]) -> Result<Directory, String> {
@@ -92,6 +93,10 @@ fn read_directory(data: &[u8]) -> Result<Directory, String> {
     }
     let eocd = eocd.ok_or_else(|| "zip: end of central directory not found".to_string())?;
 
+    // 単一ディスクのアーカイブだけを扱う。
+    if u16_at(data, eocd + 4) != Some(0) || u16_at(data, eocd + 6) != Some(0) {
+        return Err("zip: multi-disk archives are not supported".to_string());
+    }
     let mut entries = u16_at(data, eocd + 10).unwrap_or(0) as u64;
     let mut cd_size = u32_at(data, eocd + 12).unwrap_or(0) as u64;
     let mut cd_offset = u32_at(data, eocd + 16).unwrap_or(0) as u64;
@@ -101,10 +106,18 @@ fn read_directory(data: &[u8]) -> Result<Directory, String> {
             .checked_sub(20)
             .filter(|&p| u32_at(data, p) == Some(ZIP64_LOCATOR_SIG))
             .ok_or_else(|| "zip: ZIP64 end of central directory locator not found".to_string())?;
-        let z64 = u64_at(data, locator + 8)
-            .ok_or_else(|| "zip: truncated ZIP64 locator".to_string())? as usize;
+        // locator: +4 がこの ZIP64 EOCD があるディスク番号、+16 が総ディスク数。
+        if u32_at(data, locator + 4) != Some(0) || u32_at(data, locator + 16) != Some(1) {
+            return Err("zip: multi-disk archives are not supported".to_string());
+        }
+        let z64 =
+            u64_at(data, locator + 8).ok_or_else(|| "zip: truncated ZIP64 locator".to_string())?;
+        let z64 = usize::try_from(z64).map_err(|_| "zip: bad ZIP64 offset".to_string())?;
         if u32_at(data, z64) != Some(ZIP64_EOCD_SIG) {
             return Err("zip: bad ZIP64 end of central directory".to_string());
+        }
+        if u32_at(data, z64 + 16) != Some(0) || u32_at(data, z64 + 20) != Some(0) {
+            return Err("zip: multi-disk archives are not supported".to_string());
         }
         entries = u64_at(data, z64 + 32)
             .ok_or_else(|| "zip: truncated ZIP64 end of central directory".to_string())?;
@@ -126,6 +139,7 @@ fn read_directory(data: &[u8]) -> Result<Directory, String> {
     Ok(Directory {
         entries,
         offset: cd_offset as u64,
+        size: cd_size as u64,
     })
 }
 
@@ -178,29 +192,37 @@ fn zip64_extra(extra: &[u8], entry: &mut Entry, need: &mut [bool; 3]) -> Result<
 /// アーカイブから `name` のエントリを取り出す。無ければ `Ok(None)`。
 pub fn read_entry(data: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
     let dir = read_directory(data)?;
-    let mut at = dir.offset as usize;
+    let cd_start = dir.offset as usize;
+    let cd_end = cd_start
+        .checked_add(dir.size as usize)
+        .ok_or_else(|| "zip: bad central directory size".to_string())?;
+    // セントラルディレクトリは宣言された cd_size の内側だけを読む。
+    let cd = data
+        .get(cd_start..cd_end)
+        .ok_or_else(|| "zip: central directory is out of bounds".to_string())?;
+    let mut at = 0usize;
     for _ in 0..dir.entries {
-        if u32_at(data, at) != Some(CENTRAL_SIG) {
+        if u32_at(cd, at) != Some(CENTRAL_SIG) {
             return Err("zip: bad central directory entry".to_string());
         }
-        let flags = u16_at(data, at + 8).unwrap_or(0);
-        let method = u16_at(data, at + 10).unwrap_or(0);
-        let crc = u32_at(data, at + 16).unwrap_or(0);
+        let flags = u16_at(cd, at + 8).unwrap_or(0);
+        let method = u16_at(cd, at + 10).unwrap_or(0);
+        let crc = u32_at(cd, at + 16).unwrap_or(0);
         let mut entry = Entry {
             method,
             crc,
-            compressed: u32_at(data, at + 20).unwrap_or(0) as u64,
-            uncompressed: u32_at(data, at + 24).unwrap_or(0) as u64,
-            local_offset: u32_at(data, at + 42).unwrap_or(0) as u64,
+            compressed: u32_at(cd, at + 20).unwrap_or(0) as u64,
+            uncompressed: u32_at(cd, at + 24).unwrap_or(0) as u64,
+            local_offset: u32_at(cd, at + 42).unwrap_or(0) as u64,
         };
-        let name_len = u16_at(data, at + 28).unwrap_or(0) as usize;
-        let extra_len = u16_at(data, at + 30).unwrap_or(0) as usize;
-        let comment_len = u16_at(data, at + 32).unwrap_or(0) as usize;
+        let name_len = u16_at(cd, at + 28).unwrap_or(0) as usize;
+        let extra_len = u16_at(cd, at + 30).unwrap_or(0) as usize;
+        let comment_len = u16_at(cd, at + 32).unwrap_or(0) as usize;
         let name_at = at + 46;
-        let entry_name = data
+        let entry_name = cd
             .get(name_at..name_at + name_len)
             .ok_or_else(|| "zip: truncated central directory entry".to_string())?;
-        let extra = data
+        let extra = cd
             .get(name_at + name_len..name_at + name_len + extra_len)
             .ok_or_else(|| "zip: truncated central directory entry".to_string())?;
         let mut need = [
@@ -211,32 +233,55 @@ pub fn read_entry(data: &[u8], name: &str) -> Result<Option<Vec<u8>>, String> {
         if need.iter().any(|&n| n) {
             zip64_extra(extra, &mut entry, &mut need)?;
         }
-        let next = name_at + name_len + extra_len + comment_len;
+        let next = name_at
+            .checked_add(name_len)
+            .and_then(|v| v.checked_add(extra_len))
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "zip: bad central directory entry".to_string())?;
 
         if entry_name == name.as_bytes() {
             if flags & 0x1 != 0 {
                 return Err("zip: encrypted entries are not supported".to_string());
             }
-            return read_local(data, &entry).map(Some);
+            return read_local(data, &entry, entry_name, flags).map(Some);
         }
         at = next;
     }
     Ok(None)
 }
 
-fn read_local(data: &[u8], entry: &Entry) -> Result<Vec<u8>, String> {
+fn read_local(
+    data: &[u8],
+    entry: &Entry,
+    expected_name: &[u8],
+    central_flags: u16,
+) -> Result<Vec<u8>, String> {
     let at = usize::try_from(entry.local_offset)
         .map_err(|_| "zip: bad local header offset".to_string())?;
     if u32_at(data, at) != Some(LOCAL_SIG) {
         return Err("zip: bad local header".to_string());
     }
+    // ローカルヘッダの方式・フラグ・名前がセントラルディレクトリと一致するか確認する。
+    if u16_at(data, at + 6).map(|f| f & 0x1) != Some(central_flags & 0x1)
+        || u16_at(data, at + 8) != Some(entry.method)
+    {
+        return Err("zip: local header disagrees with central directory".to_string());
+    }
     let name_len =
         u16_at(data, at + 26).ok_or_else(|| "zip: truncated local header".to_string())? as usize;
     let extra_len =
         u16_at(data, at + 28).ok_or_else(|| "zip: truncated local header".to_string())? as usize;
-    let start = at
+    let name_at = at
         .checked_add(30)
-        .and_then(|v| v.checked_add(name_len))
+        .ok_or_else(|| "zip: bad local header".to_string())?;
+    let local_name = data
+        .get(name_at..name_at + name_len)
+        .ok_or_else(|| "zip: truncated local header".to_string())?;
+    if local_name != expected_name {
+        return Err("zip: local header name disagrees with central directory".to_string());
+    }
+    let start = name_at
+        .checked_add(name_len)
         .and_then(|v| v.checked_add(extra_len))
         .ok_or_else(|| "zip: bad local header".to_string())?;
     let compressed_len =
@@ -253,7 +298,13 @@ fn read_local(data: &[u8], entry: &Entry) -> Result<Vec<u8>, String> {
         return Err("zip: entry is too large".to_string());
     }
     let out = match entry.method {
-        0 => raw.to_vec(),
+        0 => {
+            // stored は圧縮サイズと非圧縮サイズが一致していなければコピーしない。
+            if entry.compressed != entry.uncompressed {
+                return Err("zip: uncompressed size mismatch".to_string());
+            }
+            raw.to_vec()
+        }
         8 => {
             let limit = entry.uncompressed.min(MAX_ENTRY_BYTES) as usize;
             miniz_oxide::inflate::decompress_to_vec_with_limit(raw, limit.max(1))
@@ -322,5 +373,58 @@ mod tests {
     #[test]
     fn crc_matches_known_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    fn eocd_offset(zip: &[u8]) -> usize {
+        zip.len() - 22
+    }
+
+    #[test]
+    fn rejects_multi_disk_archives() {
+        let mut zip = SAMPLE_ZIP.to_vec();
+        let eocd = eocd_offset(&zip);
+        zip[eocd + 4] = 1; // このディスク番号
+        assert!(read_entry(&zip, "xl/vbaProject.bin").is_err());
+    }
+
+    #[test]
+    fn rejects_central_directory_out_of_bounds() {
+        let mut zip = SAMPLE_ZIP.to_vec();
+        let eocd = eocd_offset(&zip);
+        zip[eocd + 16..eocd + 20].copy_from_slice(&0xFFFF_0000u32.to_le_bytes());
+        assert!(read_entry(&zip, "xl/vbaProject.bin").is_err());
+    }
+
+    #[test]
+    fn rejects_local_header_mismatch() {
+        let mut zip = SAMPLE_ZIP.to_vec();
+        zip[8] = 0; // ローカルヘッダの圧縮方式を deflate → stored に書き換える
+        let err = read_entry(&zip, "xl/vbaProject.bin").unwrap_err();
+        assert!(err.contains("local header"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn rejects_stored_size_mismatch() {
+        // 2 つ目のエントリ（stored の docProps/app.xml）のセントラル側の非圧縮サイズを壊す。
+        let mut zip = SAMPLE_ZIP.to_vec();
+        let cd_sig = 0x0201_4b50u32.to_le_bytes();
+        let name = b"docProps/app.xml";
+        let mut at = 0usize;
+        let mut cd = None;
+        while let Some(rel) = zip[at..].windows(4).position(|w| w == cd_sig) {
+            let p = at + rel;
+            let name_len = u16::from_le_bytes([zip[p + 28], zip[p + 29]]) as usize;
+            let name_at = p + 46;
+            if zip.get(name_at..name_at + name_len) == Some(name) {
+                cd = Some(p);
+                break;
+            }
+            at = p + 4;
+        }
+        let cd = cd.expect("central entry");
+        let size = u32::from_le_bytes([zip[cd + 24], zip[cd + 25], zip[cd + 26], zip[cd + 27]]);
+        zip[cd + 24..cd + 28].copy_from_slice(&(size + 1).to_le_bytes());
+        let err = read_entry(&zip, "docProps/app.xml").unwrap_err();
+        assert!(err.contains("size"), "unexpected error: {}", err);
     }
 }

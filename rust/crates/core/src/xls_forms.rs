@@ -8,15 +8,42 @@ pub(crate) fn cfb_open(data: &[u8]) -> Result<CfbFile<'_>, String> {
     cfb::CompoundFile::open(std::io::Cursor::new(data)).map_err(|e| format!("CFB: {}", e))
 }
 
+fn read_stream(stream: &mut impl Read) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    stream
+        .read_to_end(&mut out)
+        .map_err(|e| format!("CFB: {}", e))?;
+    Ok(out)
+}
+
 /// `paths` を順に試して最初に見つかったストリームを読む。
+///
+/// 見つからない場合はツリー全体から同じファイル名のストリームを探す。
+/// `.xls` の VBA プロジェクトは `/_VBA_PROJECT_CUR/VBA/dir` のように階層が
+/// 異なることがあるため（`VBA` ストレージ配下を優先する）。
 pub(crate) fn cfb_stream(cfb: &mut CfbFile<'_>, paths: &[&str]) -> Result<Vec<u8>, String> {
     for path in paths {
         if let Ok(mut stream) = cfb.open_stream(path) {
-            let mut out = Vec::new();
-            stream
-                .read_to_end(&mut out)
-                .map_err(|e| format!("CFB: {}", e))?;
-            return Ok(out);
+            return read_stream(&mut stream);
+        }
+    }
+    let wanted: Vec<&str> = paths.iter().filter_map(|p| p.rsplit('/').next()).collect();
+    let mut candidates: Vec<std::path::PathBuf> = cfb
+        .walk()
+        .filter(|e| e.is_stream() && wanted.iter().any(|w| e.name().eq_ignore_ascii_case(w)))
+        .map(|e| e.path().to_path_buf())
+        .collect();
+    candidates.sort_by_key(|p| {
+        let in_vba = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().eq_ignore_ascii_case("VBA"))
+            .unwrap_or(false);
+        !in_vba
+    });
+    for path in candidates {
+        if let Ok(mut stream) = cfb.open_stream(&path) {
+            return read_stream(&mut stream);
         }
     }
     Err(format!("CFB: stream not found: {}", paths.join(" | ")))

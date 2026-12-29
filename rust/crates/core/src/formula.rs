@@ -1851,14 +1851,15 @@ fn binary_elementwise(op: &str, a: &Value, b: &Value) -> Value {
                 return Value::err("#REF!");
             }
             // 不揃いな配列でも添字が範囲外にならないよう get で取り出す。
-            let pick = |m: &[Vec<Value>], single_row: bool, single_col: bool, r: usize, c: usize| {
-                let rr = if single_row { 0 } else { r };
-                let cc = if single_col { 0 } else { c };
-                m.get(rr)
-                    .and_then(|row| row.get(cc))
-                    .cloned()
-                    .unwrap_or_else(|| Value::err("#N/A"))
-            };
+            let pick =
+                |m: &[Vec<Value>], single_row: bool, single_col: bool, r: usize, c: usize| {
+                    let rr = if single_row { 0 } else { r };
+                    let cc = if single_col { 0 } else { c };
+                    m.get(rr)
+                        .and_then(|row| row.get(cc))
+                        .cloned()
+                        .unwrap_or_else(|| Value::err("#N/A"))
+                };
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {
                 let mut row = Vec::with_capacity(cols);
@@ -2177,24 +2178,18 @@ mod tests {
         ))
         .expect("fixture");
         let mut book = FormulaBook::open(&bytes).unwrap();
-        let ast = Parser::new(lex("@A1:A3").unwrap())
-        .parse()
-        .unwrap();
+        let ast = Parser::new(lex("@A1:A3").unwrap()).parse().unwrap();
         book.anchor = Some((1, 0)); // A2
         assert_eq!(book.eval_node(&ast, "data").unwrap().to_display(), "2");
         // 1 行 1 列以外の 2 次元範囲は暗黙的交差できない
-        let block_ast = Parser::new(lex("@A1:B3").unwrap())
-        .parse()
-        .unwrap();
+        let block_ast = Parser::new(lex("@A1:B3").unwrap()).parse().unwrap();
         book.anchor = Some((0, 0));
         assert!(matches!(
             book.eval_node(&block_ast, "data").unwrap(),
             Value::Error(e) if e == "#VALUE!"
         ));
         // 1 行の範囲は列で交差する（B 列なら B1）
-        let row_ast = Parser::new(lex("@A1:C1").unwrap())
-        .parse()
-        .unwrap();
+        let row_ast = Parser::new(lex("@A1:C1").unwrap()).parse().unwrap();
         book.anchor = Some((4, 1)); // B5
         assert_eq!(
             book.eval_node(&row_ast, "data").unwrap().to_display(),

@@ -25,12 +25,12 @@ impl Json {
     }
 
     pub fn size(n: usize) -> Json {
-        Json::Int(n as i64)
+        Json::Int(i64::try_from(n).unwrap_or(i64::MAX))
     }
 
     pub fn opt_size(n: Option<usize>) -> Json {
         match n {
-            Some(v) => Json::Int(v as i64),
+            Some(v) => Json::size(v),
             None => Json::Null,
         }
     }
@@ -90,8 +90,17 @@ impl Json {
                 out.push(']');
             }
             Json::Object(pairs) => {
+                // serde_json と同じくキーは辞書順。重複キーは後勝ちにする。
                 let mut sorted: Vec<&(String, Json)> = pairs.iter().collect();
                 sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut merged: Vec<&(String, Json)> = Vec::with_capacity(sorted.len());
+                for item in sorted {
+                    match merged.last_mut() {
+                        Some(last) if last.0 == item.0 => *last = item,
+                        _ => merged.push(item),
+                    }
+                }
+                let sorted = merged;
                 out.push('{');
                 for (i, (key, value)) in sorted.iter().enumerate() {
                     if i > 0 {
@@ -184,6 +193,16 @@ mod tests {
     fn escapes_strings() {
         let j = Json::str("a\"b\\c\nd\u{01}é");
         assert_eq!(j.to_json_string(), "\"a\\\"b\\\\c\\nd\\u0001é\"");
+    }
+
+    #[test]
+    fn duplicate_keys_keep_last_value() {
+        let j = Json::object(vec![
+            ("a", Json::Int(1)),
+            ("b", Json::Int(2)),
+            ("a", Json::Int(3)),
+        ]);
+        assert_eq!(j.to_json_string(), "{\"a\":3,\"b\":2}");
     }
 
     #[test]
