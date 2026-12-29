@@ -91,6 +91,8 @@ impl Value {
 #[derive(Clone, Debug)]
 enum Node {
     Lit(Value),
+    /// 配列定数 `{1,2;3,4}`（行 × 列）。
+    Array(Vec<Vec<Node>>),
     Ref(RefNode),
     Name(String),
     Unary(char, Box<Node>),
@@ -101,6 +103,8 @@ enum Node {
 #[derive(Clone, Debug)]
 struct RefNode {
     sheet: Option<String>,
+    /// 3D 参照 `Sheet1:Sheet3!A1` の終了シート。
+    sheet2: Option<String>,
     r1: u32,
     c1: u32,
     r2: u32,
@@ -336,6 +340,12 @@ impl Parser {
                 return Ok(Node::Unary(op.chars().next().unwrap(), Box::new(n)));
             }
         }
+        // 暗黙的交差 `@範囲`
+        if matches!(self.current(), Tok::Sym('@')) {
+            self.advance();
+            let n = self.parse_unary()?;
+            return Ok(Node::Unary('@', Box::new(n)));
+        }
         let mut n = self.parse_primary()?;
         while matches!(self.current(), Tok::Op(op) if op == "%") {
             self.advance();
@@ -361,7 +371,8 @@ impl Parser {
                 self.advance();
                 if matches!(self.current(), Tok::Sym('!')) {
                     self.advance();
-                    return self.parse_ref_after_sheet(Some(s));
+                    let (first, second) = split_sheet_range(&s);
+                    return self.parse_ref_after_sheet(Some(first), second);
                 }
                 Ok(Node::Lit(Value::Text(s)))
             }
@@ -396,7 +407,22 @@ impl Parser {
                 }
                 if matches!(self.current(), Tok::Sym('!')) {
                     self.advance();
-                    return self.parse_ref_after_sheet(Some(w));
+                    return self.parse_ref_after_sheet(Some(w), None);
+                }
+                // 構造化参照（テーブル）: `Table1[列名]`。テーブル定義は読まないので #REF!。
+                if matches!(self.current(), Tok::Sym('[')) {
+                    self.skip_brackets()?;
+                    while matches!(self.current(), Tok::Sym('[')) {
+                        self.skip_brackets()?;
+                    }
+                    return Ok(Node::Lit(Value::Error("#REF!".to_string())));
+                }
+                // 3D 参照: `Sheet1:Sheet3!A1`
+                if let Some(end_sheet) = self.three_d_sheet_end() {
+                    self.advance(); // ':'
+                    self.advance(); // 終了シート名
+                    self.advance(); // '!'
+                    return self.parse_ref_after_sheet(Some(w), Some(end_sheet));
                 }
                 if w.eq_ignore_ascii_case("TRUE") {
                     return Ok(Node::Lit(Value::Bool(true)));
@@ -405,7 +431,7 @@ impl Parser {
                     return Ok(Node::Lit(Value::Bool(false)));
                 }
                 if let Some((r, c)) = parse_a1(&w) {
-                    return self.finish_ref(None, r, c);
+                    return self.finish_ref(None, None, r, c);
                 }
                 if let Some(c) = parse_col(&w) {
                     if matches!(self.current(), Tok::Sym(':')) {
@@ -415,6 +441,7 @@ impl Parser {
                                 self.advance();
                                 return Ok(Node::Ref(RefNode {
                                     sheet: None,
+                                    sheet2: None,
                                     r1: 0,
                                     c1: c,
                                     r2: 0,
@@ -426,6 +453,35 @@ impl Parser {
                 }
                 Ok(Node::Name(w))
             }
+            Tok::Sym('{') => {
+                self.advance();
+                if matches!(self.current(), Tok::Sym('}')) {
+                    return Err("empty array".to_string());
+                }
+                let mut rows: Vec<Vec<Node>> = Vec::new();
+                let mut row: Vec<Node> = Vec::new();
+                loop {
+                    row.push(self.parse_cmp()?);
+                    match self.current() {
+                        Tok::Sym(',') => {
+                            self.advance();
+                        }
+                        Tok::Sym(';') => {
+                            self.advance();
+                            rows.push(std::mem::take(&mut row));
+                        }
+                        Tok::Sym('}') => {
+                            self.advance();
+                            rows.push(row);
+                            break;
+                        }
+                        x => return Err(format!("unexpected token in array: {:?}", x)),
+                    }
+                }
+                Ok(Node::Array(rows))
+            }
+            // 外部ブック参照: `[Book1.xlsx]Sheet1!A1` / `[1]Sheet1!A1` / `[Book]Name`
+            Tok::Sym('[') => self.parse_external_ref(),
             Tok::Sym('(') => {
                 self.advance();
                 let n = self.parse_cmp()?;
@@ -438,16 +494,97 @@ impl Parser {
             x => Err(format!("unexpected token: {:?}", x)),
         }
     }
-    fn parse_ref_after_sheet(&mut self, sheet: Option<String>) -> Result<Node, String> {
+    /// 現在位置が `: シート2 !` なら終了シート名を返す。
+    fn three_d_sheet_end(&self) -> Option<String> {
+        if !matches!(self.toks.get(self.pos), Some(Tok::Sym(':'))) {
+            return None;
+        }
+        let end = match self.toks.get(self.pos + 1) {
+            Some(Tok::Word(w)) => w.clone(),
+            _ => return None,
+        };
+        if matches!(self.toks.get(self.pos + 2), Some(Tok::Sym('!'))) {
+            Some(end)
+        } else {
+            None
+        }
+    }
+    /// `[...]` を入れ子も含めて読み飛ばす（現在位置は `[`）。
+    fn skip_brackets(&mut self) -> Result<(), String> {
+        if !matches!(self.current(), Tok::Sym('[')) {
+            return Err("expected '['".to_string());
+        }
+        let mut depth = 0usize;
+        loop {
+            match self.current() {
+                Tok::Sym('[') => {
+                    depth += 1;
+                    self.advance();
+                }
+                Tok::Sym(']') => {
+                    depth -= 1;
+                    self.advance();
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                Tok::End => return Err("unterminated '['".to_string()),
+                _ => self.advance(),
+            }
+        }
+    }
+    /// 外部ブック参照を読み飛ばして `#REF!` にする（外部ブックは読めないため）。
+    fn parse_external_ref(&mut self) -> Result<Node, String> {
+        self.skip_brackets()?;
+        let has_bang = matches!(self.current(), Tok::Word(_) | Tok::Quote(_))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Sym('!')));
+        if has_bang {
+            self.advance();
+            self.advance();
+            self.skip_reference_tail()?;
+        } else if matches!(self.current(), Tok::Word(_)) {
+            // 外部ブックの定義名 `[Book]Name`
+            self.advance();
+        }
+        Ok(Node::Lit(Value::Error("#REF!".to_string())))
+    }
+    fn skip_reference_tail(&mut self) -> Result<(), String> {
+        match self.current().clone() {
+            Tok::Word(_) => {
+                self.advance();
+                if matches!(self.current(), Tok::Sym(':')) {
+                    self.advance();
+                    if matches!(self.current(), Tok::Word(_)) {
+                        self.advance();
+                    }
+                }
+                Ok(())
+            }
+            Tok::Err(_) => {
+                self.advance();
+                Ok(())
+            }
+            x => Err(format!("expected reference, got {:?}", x)),
+        }
+    }
+    fn parse_ref_after_sheet(
+        &mut self,
+        sheet: Option<String>,
+        sheet2: Option<String>,
+    ) -> Result<Node, String> {
         let w = match self.current().clone() {
             Tok::Word(w) => {
                 self.advance();
                 w
             }
+            Tok::Err(e) => {
+                self.advance();
+                return Ok(Node::Lit(Value::Error(e)));
+            }
             x => return Err(format!("expected reference, got {:?}", x)),
         };
         if let Some((r, c)) = parse_a1(&w) {
-            return self.finish_ref(sheet, r, c);
+            return self.finish_ref(sheet, sheet2, r, c);
         }
         if let Some(c) = parse_col(&w) {
             if matches!(self.current(), Tok::Sym(':')) {
@@ -457,6 +594,7 @@ impl Parser {
                         self.advance();
                         return Ok(Node::Ref(RefNode {
                             sheet,
+                            sheet2,
                             r1: 0,
                             c1: c,
                             r2: 0,
@@ -468,7 +606,13 @@ impl Parser {
         }
         Err(format!("bad reference: {}", w))
     }
-    fn finish_ref(&mut self, sheet: Option<String>, r1: u32, c1: u32) -> Result<Node, String> {
+    fn finish_ref(
+        &mut self,
+        sheet: Option<String>,
+        sheet2: Option<String>,
+        r1: u32,
+        c1: u32,
+    ) -> Result<Node, String> {
         if matches!(self.current(), Tok::Sym(':')) {
             self.advance();
             let w2 = match self.current().clone() {
@@ -481,6 +625,7 @@ impl Parser {
             let (r2, c2) = parse_a1(&w2).ok_or_else(|| format!("bad range end: {}", w2))?;
             return Ok(Node::Ref(RefNode {
                 sheet,
+                sheet2,
                 r1,
                 c1,
                 r2,
@@ -489,11 +634,20 @@ impl Parser {
         }
         Ok(Node::Ref(RefNode {
             sheet,
+            sheet2,
             r1,
             c1,
             r2: r1,
             c2: c1,
         }))
+    }
+}
+
+/// `'Sheet 1:Sheet 3'` のような 3D 参照のシート名を 2 つに分ける。
+fn split_sheet_range(s: &str) -> (String, Option<String>) {
+    match s.split_once(':') {
+        Some((first, second)) => (first.to_string(), Some(second.to_string())),
+        None => (s.to_string(), None),
     }
 }
 
@@ -509,6 +663,8 @@ pub struct FormulaBook {
     names: HashMap<String, String>,
     cache: HashMap<(String, u32, u32), Value>,
     evaluating: HashSet<(String, u32, u32)>,
+    /// 評価中の数式セルの位置（`@` の暗黙的交差に使う）。
+    anchor: Option<(u32, u32)>,
 }
 
 impl FormulaBook {
@@ -531,9 +687,11 @@ impl FormulaBook {
             }
             let mut formulas = HashMap::new();
             if let Ok(fr) = wb.worksheet_formula(name) {
-                for (r, c, f) in fr.cells() {
+                // `Range::cells()` は範囲の開始位置からの相対座標を返す。
+                let (fr0, fc0) = fr.start().unwrap_or((0, 0));
+                for (rel_r, rel_c, f) in fr.cells() {
                     if !f.trim().is_empty() {
-                        formulas.insert((r as u32, c as u32), f.clone());
+                        formulas.insert((fr0 + rel_r as u32, fc0 + rel_c as u32), f.clone());
                     }
                 }
             }
@@ -545,6 +703,7 @@ impl FormulaBook {
             names,
             cache: HashMap::new(),
             evaluating: HashSet::new(),
+            anchor: None,
         })
     }
 
@@ -569,6 +728,7 @@ impl FormulaBook {
             pos: 0,
         };
         let node = parser.parse()?;
+        self.anchor = None;
         self.eval_node(&node, &sheet_name)
     }
 
@@ -584,6 +744,10 @@ impl FormulaBook {
         match node {
             Node::Lit(v) => Ok(v.clone()),
             Node::Ref(r) => {
+                if let Some(end_sheet) = r.sheet2.as_deref() {
+                    let start_sheet = r.sheet.as_deref().unwrap_or(sheet);
+                    return Ok(self.get_3d_range(start_sheet, end_sheet, r.r1, r.c1, r.r2, r.c2));
+                }
                 let sh = r
                     .sheet
                     .as_deref()
@@ -613,17 +777,37 @@ impl FormulaBook {
                 }
                 Ok(Value::err("#NAME?"))
             }
+            Node::Array(rows) => {
+                let mut out = Vec::new();
+                for row in rows {
+                    let mut values = Vec::new();
+                    for node in row {
+                        let v = self.eval_node(node, sheet)?;
+                        values.push(v.scalar().clone());
+                    }
+                    out.push(values);
+                }
+                Ok(Value::Range(out))
+            }
             Node::Unary(op, arg) => {
+                if *op == '@' {
+                    if let Node::Ref(r) = &**arg {
+                        return Ok(self.implicit_intersection(r, sheet));
+                    }
+                    let v = self.eval_node(arg, sheet)?;
+                    if matches!(v, Value::Range(_)) {
+                        return Ok(Value::err("#VALUE!"));
+                    }
+                    return Ok(v);
+                }
                 let v = self.eval_node(arg, sheet)?;
                 if v.is_error() {
                     return Ok(v);
                 }
-                match op {
-                    '+' => Ok(v),
-                    '-' => Ok(Value::Number(-v.to_number()?)),
-                    '%' => Ok(Value::Number(v.to_number()? / 100.0)),
-                    _ => Ok(Value::err("#VALUE!")),
+                if matches!(v, Value::Range(_)) {
+                    return Ok(unary_elementwise(*op, &v));
                 }
+                unary_scalar(*op, &v)
             }
             Node::Binary(op, left, right) => {
                 let a = self.eval_node(left, sheet)?;
@@ -634,37 +818,10 @@ impl FormulaBook {
                 if b.is_error() {
                     return Ok(b);
                 }
-                if op == "&" {
-                    return Ok(Value::Text(format!("{}{}", a.to_text(), b.to_text())));
+                if matches!(a, Value::Range(_)) || matches!(b, Value::Range(_)) {
+                    return Ok(binary_elementwise(op, &a, &b));
                 }
-                if ["=", "<>", "<", "<=", ">", ">="].contains(&op.as_str()) {
-                    let cmp = compare_values(&a, &b);
-                    let r = match op.as_str() {
-                        "=" => cmp == 0,
-                        "<>" => cmp != 0,
-                        "<" => cmp < 0,
-                        "<=" => cmp <= 0,
-                        ">" => cmp > 0,
-                        _ => cmp >= 0,
-                    };
-                    return Ok(Value::Bool(r));
-                }
-                let x = a.to_number()?;
-                let y = b.to_number()?;
-                let r = match op.as_str() {
-                    "+" => x + y,
-                    "-" => x - y,
-                    "*" => x * y,
-                    "/" => {
-                        if y == 0.0 {
-                            return Ok(Value::err("#DIV/0!"));
-                        }
-                        x / y
-                    }
-                    "^" => x.powf(y),
-                    _ => return Ok(Value::err("#VALUE!")),
-                };
-                Ok(Value::Number(r))
+                binary_scalar(op, &a, &b)
             }
             Node::Call(name, args) => self.eval_call(name, args, sheet),
         }
@@ -691,6 +848,8 @@ impl FormulaBook {
                 if !self.evaluating.insert(key.clone()) {
                     return Value::err("#REF!");
                 }
+                let saved_anchor = self.anchor;
+                self.anchor = Some((row, col));
                 let res = {
                     let text = f.trim().trim_start_matches('=').to_string();
                     let parsed = lex(&text).and_then(|t| {
@@ -704,6 +863,7 @@ impl FormulaBook {
                         Err(_) => Value::err("#NAME?"),
                     }
                 };
+                self.anchor = saved_anchor;
                 self.evaluating.remove(&key);
                 self.cache.insert(key, res.clone());
                 return res;
@@ -753,6 +913,85 @@ impl FormulaBook {
         Value::Range(rows)
     }
 
+    /// 3D 参照 `Sheet1:Sheet3!A1:B2`。指定シート間のセルを 1 つの範囲にまとめる。
+    fn get_3d_range(
+        &mut self,
+        sheet1: &str,
+        sheet2: &str,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+    ) -> Value {
+        let i1 = self
+            .sheet_order
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(sheet1));
+        let i2 = self
+            .sheet_order
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(sheet2));
+        let (Some(i1), Some(i2)) = (i1, i2) else {
+            return Value::err("#REF!");
+        };
+        let (lo, hi) = if i1 <= i2 { (i1, i2) } else { (i2, i1) };
+        let names: Vec<String> = self.sheet_order[lo..=hi].to_vec();
+        let rr1 = if r1 == 0 { None } else { Some(r1 - 1) };
+        let cc1 = if c1 == 0 { None } else { Some(c1 - 1) };
+        let rr2 = if r2 == 0 { None } else { Some(r2 - 1) };
+        let cc2 = if c2 == 0 { None } else { Some(c2 - 1) };
+        let mut rows = Vec::new();
+        for name in names {
+            let key = name.to_ascii_lowercase();
+            if !self.sheets.contains_key(&key) {
+                return Value::err("#REF!");
+            }
+            match self.get_range(&key, rr1, cc1, rr2, cc2) {
+                Value::Range(part) => rows.extend(part),
+                _ => return Value::err("#REF!"),
+            }
+        }
+        Value::Range(rows)
+    }
+
+    /// `@範囲` の暗黙的交差。数式セルの位置（アンカー）と交差する行・列の値を返す。
+    fn implicit_intersection(&mut self, r: &RefNode, sheet: &str) -> Value {
+        let sh = r
+            .sheet
+            .as_deref()
+            .map(|s| self.normalize_sheet(s))
+            .unwrap_or_else(|| sheet.to_string());
+        if !self.sheets.contains_key(&sh) {
+            return Value::err("#REF!");
+        }
+        if r.r1 != 0 && r.r1 == r.r2 && r.c1 != 0 && r.c1 == r.c2 {
+            return self.get_cell(&sh, r.r1 - 1, r.c1 - 1);
+        }
+        let Some((anchor_row, anchor_col)) = self.anchor else {
+            return Value::err("#VALUE!");
+        };
+        let (row, col) = (anchor_row + 1, anchor_col + 1);
+        if r.r1 != 0 && r.r1 == r.r2 {
+            // 1 行の範囲 → アンカーの列で交差する
+            let c1 = r.c1.max(1);
+            let c2 = if r.c2 == 0 { u32::MAX } else { r.c2 };
+            if col >= c1 && col <= c2 {
+                return self.get_cell(&sh, r.r1 - 1, col - 1);
+            }
+            return Value::err("#VALUE!");
+        }
+        if r.c1 != 0 && r.c1 == r.c2 {
+            // 1 列の範囲 → アンカーの行で交差する
+            let r1 = r.r1.max(1);
+            let r2 = if r.r2 == 0 { u32::MAX } else { r.r2 };
+            if row >= r1 && row <= r2 {
+                return self.get_cell(&sh, row - 1, r.c1 - 1);
+            }
+            return Value::err("#VALUE!");
+        }
+        Value::err("#VALUE!")
+    }
+
     fn eval_call(&mut self, name: &str, args: &[Node], sheet: &str) -> Result<Value, String> {
         let fn_name = name.trim_start_matches("_XLFN.").to_ascii_uppercase();
         if fn_name == "IF" {
@@ -794,13 +1033,13 @@ impl FormulaBook {
                 }
             }
         }
-        let flat = flatten_values(&vals);
+        let flat = flatten_args(&vals);
         call_function(&fn_name, &vals, &flat)
     }
 }
 
 /// 関数名から実装を振り分ける（`IF` / `IFERROR` は `eval_call` 側で先に処理する）。
-fn call_function(name: &str, vals: &[Value], flat: &[Value]) -> Result<Value, String> {
+fn call_function(name: &str, vals: &[Value], flat: &[ArgValue]) -> Result<Value, String> {
     match name {
         "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" => aggregate(name, flat),
         "AND" | "OR" | "NOT" => logic(name, vals, flat),
@@ -822,8 +1061,55 @@ fn first_arg(vals: &[Value]) -> Value {
 }
 
 /// `SUM` / `AVERAGE` / `MIN` / `MAX` / `COUNT` / `COUNTA`
-fn aggregate(name: &str, flat: &[Value]) -> Result<Value, String> {
-    let nums: Vec<f64> = flat.iter().filter_map(|v| v.to_number().ok()).collect();
+///
+/// 範囲内の文字列・論理値は無視し、直接の引数は数値に変換する。
+/// `SUM` / `AVERAGE` / `MIN` / `MAX` は範囲内のエラーを伝播するが、
+/// `COUNT` / `COUNTA` は数えるだけでエラーにしない。
+fn aggregate(name: &str, flat: &[ArgValue]) -> Result<Value, String> {
+    if name == "COUNTA" {
+        let n = flat
+            .iter()
+            .filter(|a| !matches!(a.value, Value::Empty))
+            .count();
+        return Ok(Value::Number(n as f64));
+    }
+    if name == "COUNT" {
+        let n = flat
+            .iter()
+            .filter(|a| match &a.value {
+                Value::Number(_) => true,
+                Value::Bool(_) => !a.from_range,
+                Value::Text(t) => {
+                    !a.from_range && !t.trim().is_empty() && t.trim().parse::<f64>().is_ok()
+                }
+                _ => false,
+            })
+            .count();
+        return Ok(Value::Number(n as f64));
+    }
+
+    let mut nums: Vec<f64> = Vec::new();
+    for arg in flat {
+        match &arg.value {
+            Value::Error(e) => return Err(e.clone()),
+            Value::Number(n) => nums.push(*n),
+            Value::Empty => {}
+            Value::Text(t) => {
+                if !arg.from_range {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        nums.push(t.parse::<f64>().map_err(|_| "#VALUE!".to_string())?);
+                    }
+                }
+            }
+            Value::Bool(_) => {
+                if !arg.from_range {
+                    nums.push(arg.value.to_number()?);
+                }
+            }
+            Value::Range(_) => {}
+        }
+    }
     Ok(match name {
         "SUM" => Value::Number(nums.iter().sum()),
         "AVERAGE" => {
@@ -843,25 +1129,31 @@ fn aggregate(name: &str, flat: &[Value]) -> Result<Value, String> {
         } else {
             nums.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
         }),
-        "COUNT" => Value::Number(nums.len() as f64),
-        _ => Value::Number(flat.iter().filter(|v| !matches!(v, Value::Empty)).count() as f64),
+        _ => return Ok(Value::err("#VALUE!")),
     })
 }
 
 /// `AND` / `OR` / `NOT`
-fn logic(name: &str, vals: &[Value], flat: &[Value]) -> Result<Value, String> {
+///
+/// 範囲内の文字列と空セルは無視し、直接の引数は `TRUE` / `FALSE` や数値に変換する。
+fn logic(name: &str, vals: &[Value], flat: &[ArgValue]) -> Result<Value, String> {
     if name == "NOT" {
         return Ok(Value::Bool(!first_arg(vals).to_bool()?));
     }
     let mut any = false;
     let mut acc = name == "AND";
-    for v in flat {
-        if matches!(v, Value::Empty) {
-            continue;
+    for arg in flat {
+        match &arg.value {
+            Value::Error(e) => return Err(e.clone()),
+            Value::Empty => continue,
+            Value::Text(_) if arg.from_range => continue,
+            Value::Range(_) => continue,
+            _ => {
+                any = true;
+                let b = arg.value.to_bool()?;
+                acc = if name == "AND" { acc && b } else { acc || b };
+            }
         }
-        any = true;
-        let b = v.to_bool()?;
-        acc = if name == "AND" { acc && b } else { acc || b };
     }
     if !any {
         return Ok(Value::err("#VALUE!"));
@@ -1082,8 +1374,25 @@ fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
             };
             match &vals[0] {
                 Value::Range(rows) => {
-                    if row == 0 || col == 0 {
-                        return Ok(Value::err("#VALUE!"));
+                    // 行 0 は列全体、列 0 は行全体を返す（Excel と同じ）。
+                    if row == 0 && col == 0 {
+                        return Ok(Value::Range(rows.clone()));
+                    }
+                    if row == 0 {
+                        let mut out = Vec::new();
+                        for r in rows {
+                            match r.get(col - 1) {
+                                Some(v) => out.push(vec![v.clone()]),
+                                None => return Ok(Value::err("#REF!")),
+                            }
+                        }
+                        return Ok(Value::Range(out));
+                    }
+                    if col == 0 {
+                        return match rows.get(row - 1) {
+                            Some(r) => Ok(Value::Range(vec![r.clone()])),
+                            None => Ok(Value::err("#REF!")),
+                        };
                     }
                     let r = match rows.get(row - 1) {
                         Some(r) => r,
@@ -1111,13 +1420,16 @@ fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
             } else {
                 1.0
             };
+            // 完全一致（match_type = 0）のときだけワイルドカードを使う。
+            let wildcard =
+                match_type == 0.0 && matches!(&lookup, Value::Text(t) if has_wildcard(t));
             let mut found: Option<usize> = None;
             for (idx, v) in list.iter().enumerate() {
-                let cmp = compare_values(v, &lookup);
-                if cmp == 0 {
+                if lookup_matches(&lookup, v, wildcard) {
                     found = Some(idx + 1);
                     break;
                 }
+                let cmp = compare_values(v, &lookup);
                 if (match_type > 0.0 && cmp < 0) || (match_type < 0.0 && cmp > 0) {
                     found = Some(idx + 1);
                 }
@@ -1142,12 +1454,14 @@ fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
             if col_index == 0 || table.iter().any(|r| col_index > r.len()) {
                 return Ok(Value::err("#REF!"));
             }
+            // 範囲検索（approx = FALSE）のときだけワイルドカードを使う。
+            let wildcard = !approx && matches!(&lookup, Value::Text(t) if has_wildcard(t));
             let mut found: Option<Value> = None;
             for row in table {
                 if row.is_empty() {
                     continue;
                 }
-                if compare_values(&row[0], &lookup) == 0 {
+                if lookup_matches(&lookup, &row[0], wildcard) {
                     found = Some(row[col_index - 1].clone());
                     break;
                 }
@@ -1170,6 +1484,8 @@ fn date(name: &str, vals: &[Value]) -> Result<Value, String> {
             let y = vals[0].to_number()? as i64;
             let m = vals[1].to_number()? as i64;
             let d = vals[2].to_number()? as i64;
+            // Excel は 0〜1899 の年を 1900 加算する。
+            let y = if (0..1900).contains(&y) { y + 1900 } else { y };
             let (y, m) = {
                 let mut y = y;
                 let mut m = m;
@@ -1183,13 +1499,26 @@ fn date(name: &str, vals: &[Value]) -> Result<Value, String> {
                 m -= delta * 12;
                 (y, m)
             };
+            if !(1900..=9999).contains(&y) {
+                return Ok(Value::err("#NUM!"));
+            }
+            // Excel の 1900 年うるう年バグ: 1900/2/29 がシリアル 60。
+            if y == 1900 && m == 2 && d == 29 {
+                return Ok(Value::Number(60.0));
+            }
             let base = days_from_civil(y, m, 1) + (d - 1);
             let serial = base - days_from_civil(1899, 12, 31);
+            if serial < 0 {
+                return Ok(Value::err("#NUM!"));
+            }
             let serial = if serial >= 60 { serial + 1 } else { serial };
             Ok(Value::Number(serial as f64))
         }
         _ => {
             let serial = first_arg(vals).to_number()?.floor() as i64;
+            if serial < 0 {
+                return Ok(Value::err("#NUM!"));
+            }
             let (y, m, d) = serial_to_ymd(serial);
             Ok(Value::Number(match name {
                 "YEAR" => y,
@@ -1216,21 +1545,41 @@ impl Value {
     }
 }
 
-fn flatten_values(vals: &[Value]) -> Vec<Value> {
+/// 関数に渡された 1 引数。`from_range` はセル範囲由来かどうか。
+///
+/// Excel は `SUM` / `COUNT` / `AND` などで、範囲内の文字列や論理値を無視する
+/// 一方、直接の引数（`SUM("5")` など）は数値に変換する。
+#[derive(Clone, Debug)]
+struct ArgValue {
+    value: Value,
+    from_range: bool,
+}
+
+fn flatten_args(vals: &[Value]) -> Vec<ArgValue> {
     let mut out = Vec::new();
     for v in vals {
         match v {
             Value::Range(rows) => {
                 for r in rows {
                     for c in r {
-                        out.push(c.clone());
+                        out.push(ArgValue {
+                            value: c.clone(),
+                            from_range: true,
+                        });
                     }
                 }
             }
-            _ => out.push(v.clone()),
+            _ => out.push(ArgValue {
+                value: v.clone(),
+                from_range: false,
+            }),
         }
     }
     out
+}
+
+fn flatten_values(vals: &[Value]) -> Vec<Value> {
+    flatten_args(vals).into_iter().map(|a| a.value).collect()
 }
 
 fn data_to_value(d: &Data) -> Value {
@@ -1271,12 +1620,209 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 
 fn serial_to_ymd(serial: i64) -> (i64, i64, i64) {
+    // Excel の 1900 年うるう年バグにより 60 は存在しないはずの 1900/2/29。
+    if serial == 60 {
+        return (1900, 2, 29);
+    }
+    // シリアル 0 は Excel では 1900/1/0 として扱われる。
+    if serial == 0 {
+        return (1900, 1, 0);
+    }
     let mut days = serial;
     if days > 60 {
         days -= 1;
     }
     let z = days + days_from_civil(1899, 12, 31);
     civil_from_days(z)
+}
+
+fn unary_scalar(op: char, v: &Value) -> Result<Value, String> {
+    match op {
+        '+' => Ok(v.clone()),
+        '-' => Ok(Value::Number(-v.to_number()?)),
+        '%' => Ok(Value::Number(v.to_number()? / 100.0)),
+        _ => Ok(Value::err("#VALUE!")),
+    }
+}
+
+fn unary_elementwise(op: char, v: &Value) -> Value {
+    match v {
+        Value::Range(rows) => Value::Range(
+            rows.iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| {
+                            if cell.is_error() {
+                                cell.clone()
+                            } else {
+                                unary_scalar(op, cell).unwrap_or_else(|e| Value::err(&e))
+                            }
+                        })
+                        .collect()
+                })
+                .collect(),
+        ),
+        _ => unary_scalar(op, v).unwrap_or_else(|e| Value::err(&e)),
+    }
+}
+
+fn binary_scalar(op: &str, a: &Value, b: &Value) -> Result<Value, String> {
+    if a.is_error() {
+        return Ok(a.clone());
+    }
+    if b.is_error() {
+        return Ok(b.clone());
+    }
+    if op == "&" {
+        return Ok(Value::Text(format!("{}{}", a.to_text(), b.to_text())));
+    }
+    if ["=", "<>", "<", "<=", ">", ">="].contains(&op) {
+        let cmp = compare_values(a, b);
+        let r = match op {
+            "=" => cmp == 0,
+            "<>" => cmp != 0,
+            "<" => cmp < 0,
+            "<=" => cmp <= 0,
+            ">" => cmp > 0,
+            _ => cmp >= 0,
+        };
+        return Ok(Value::Bool(r));
+    }
+    let x = a.to_number()?;
+    let y = b.to_number()?;
+    let r = match op {
+        "+" => x + y,
+        "-" => x - y,
+        "*" => x * y,
+        "/" => {
+            if y == 0.0 {
+                return Ok(Value::err("#DIV/0!"));
+            }
+            x / y
+        }
+        "^" => x.powf(y),
+        _ => return Ok(Value::err("#VALUE!")),
+    };
+    Ok(Value::Number(r))
+}
+
+/// 配列（セル範囲）を含む二項演算。要素ごとに計算し、1×1 の範囲はスカラーとして扱う。
+fn binary_elementwise(op: &str, a: &Value, b: &Value) -> Value {
+    let scalar_op =
+        |x: &Value, y: &Value| binary_scalar(op, x, y).unwrap_or_else(|e| Value::err(&e));
+    match (a, b) {
+        (Value::Range(ra), Value::Range(rb)) => {
+            let rows_a = ra.len();
+            let cols_a = ra.first().map(|r| r.len()).unwrap_or(0);
+            let rows_b = rb.len();
+            let cols_b = rb.first().map(|r| r.len()).unwrap_or(0);
+            // Excel と同じく、行数・列数が一致するか、どちらかが 1 なら拡張する。
+            let rows_ok = rows_a == rows_b || rows_a == 1 || rows_b == 1;
+            let cols_ok = cols_a == cols_b || cols_a == 1 || cols_b == 1;
+            if !rows_ok || !cols_ok || rows_a == 0 || cols_a == 0 || rows_b == 0 || cols_b == 0 {
+                return Value::err("#N/A");
+            }
+            let rows = rows_a.max(rows_b);
+            let cols = cols_a.max(cols_b);
+            let mut out = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let mut row = Vec::with_capacity(cols);
+                for c in 0..cols {
+                    let x = &ra[if rows_a == 1 { 0 } else { r }][if cols_a == 1 { 0 } else { c }];
+                    let y = &rb[if rows_b == 1 { 0 } else { r }][if cols_b == 1 { 0 } else { c }];
+                    row.push(scalar_op(x, y));
+                }
+                out.push(row);
+            }
+            Value::Range(out)
+        }
+        (Value::Range(ra), _) => Value::Range(
+            ra.iter()
+                .map(|row| row.iter().map(|v| scalar_op(v, b)).collect())
+                .collect(),
+        ),
+        (_, Value::Range(rb)) => Value::Range(
+            rb.iter()
+                .map(|row| row.iter().map(|v| scalar_op(a, v)).collect())
+                .collect(),
+        ),
+        _ => scalar_op(a, b),
+    }
+}
+
+/// Excel のワイルドカード（`*` = 任意の文字列、`?` = 任意の 1 文字、`~` でエスケープ）
+/// を含むか。
+fn has_wildcard(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('~')
+}
+
+/// ワイルドカード付きのパターンが `text` に一致するか（大文字小文字は区別しない）。
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    enum Tok {
+        AnySeq,
+        AnyOne,
+        Ch(char),
+    }
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '~' if i + 1 < p.len() => {
+                toks.push(Tok::Ch(p[i + 1]));
+                i += 2;
+            }
+            '*' => {
+                toks.push(Tok::AnySeq);
+                i += 1;
+            }
+            '?' => {
+                toks.push(Tok::AnyOne);
+                i += 1;
+            }
+            c => {
+                toks.push(Tok::Ch(c));
+                i += 1;
+            }
+        }
+    }
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    for tok in &toks {
+        let mut next = vec![false; t.len() + 1];
+        match tok {
+            Tok::AnySeq => {
+                let mut seen = false;
+                for (j, slot) in next.iter_mut().enumerate() {
+                    if dp[j] {
+                        seen = true;
+                    }
+                    *slot = seen;
+                }
+            }
+            Tok::AnyOne => {
+                next[1..].copy_from_slice(&dp[..t.len()]);
+            }
+            Tok::Ch(c) => {
+                for j in 1..=t.len() {
+                    next[j] = dp[j - 1] && t[j - 1] == *c;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[t.len()]
+}
+
+/// 検索値がテキストのワイルドカードならパターン照合、それ以外は通常の比較。
+fn lookup_matches(lookup: &Value, candidate: &Value, wildcard: bool) -> bool {
+    if wildcard {
+        if let (Value::Text(p), Value::Text(t)) = (lookup.scalar(), candidate.scalar()) {
+            return wildcard_match(p, t);
+        }
+    }
+    compare_values(candidate, lookup) == 0
 }
 
 fn compare_values(a: &Value, b: &Value) -> i32 {
@@ -1356,6 +1902,112 @@ mod tests {
         assert_eq!(eval("=COLUMNS(A1:B3)"), "2");
         assert_eq!(eval("=SUBSTITUTE(\"a-b-c\",\"-\",\"+\")"), "a+b+c");
         assert_eq!(eval("=REPLACE(\"abcdef\",2,3,\"X\")"), "aXef");
+    }
+
+    #[test]
+    fn evaluates_arrays_and_elementwise_ops() {
+        assert_eq!(eval("=SUM({1,2;3,4})"), "10");
+        assert_eq!(eval("=SUM({1,2}+1)"), "5");
+        assert_eq!(eval("=SUM({1,2}+{10,20;30,40})"), "106");
+        assert_eq!(eval("=SUM({1,2}*{2,3})"), "8");
+        assert_eq!(eval("=ROWS({1,2;3,4})"), "2");
+        assert_eq!(eval("=COLUMNS({1,2;3,4})"), "2");
+        assert_eq!(eval("=INDEX({1,2;3,4},2,2)"), "4");
+    }
+
+    #[test]
+    fn evaluates_3d_external_and_structured_refs() {
+        assert_eq!(eval("=SUM(Data:Other!A1)"), "11");
+        assert_eq!(eval("=SUM(Data:Other!A1:A3)"), "36");
+        assert_eq!(eval("=SUM([Book1.xlsx]Data!A1)"), "#REF!");
+        assert_eq!(eval("=SUM(Table1[Col])"), "#REF!");
+    }
+
+    #[test]
+    fn matches_wildcards_and_full_row_or_column_index() {
+        assert_eq!(eval("=MATCH(\"He*\",B1:B3,0)"), "1");
+        assert_eq!(eval("=MATCH(\"W?rld\",B1:B3,0)"), "2");
+        assert_eq!(eval("=VLOOKUP(\"W?rld\",B1:C3,1,FALSE)"), "World");
+        assert_eq!(eval("=SUM(INDEX(A1:B3,0,1))"), "6");
+        assert_eq!(eval("=INDEX(A1:B3,2,0)"), "2");
+    }
+
+    #[test]
+    fn aggregates_follow_excel_range_semantics() {
+        // 範囲内の文字列は無視し、直接の引数は数値に変換する。
+        assert_eq!(eval("=SUM(B1:B2)"), "0");
+        assert_eq!(eval("=COUNT(B1:B2)"), "0");
+        assert_eq!(eval("=COUNTA(B1:B3)"), "2");
+        assert_eq!(eval("=SUM(\"5\")"), "5");
+        assert_eq!(eval("=COUNT(\"5\")"), "1");
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        assert!(eval_formula(&bytes, Some("Data"), "=SUM(1,\"a\")").is_err());
+    }
+
+    #[test]
+    fn handles_dates_like_excel() {
+        assert_eq!(eval("=DATE(1900,1,1)"), "1");
+        assert_eq!(eval("=DATE(1900,2,28)"), "59");
+        assert_eq!(eval("=DATE(1900,2,29)"), "60");
+        assert_eq!(eval("=DATE(1900,3,1)"), "61");
+        assert_eq!(eval("=DAY(60)"), "29");
+        assert_eq!(eval("=MONTH(60)"), "2");
+        assert_eq!(eval("=YEAR(DATE(24,1,1))"), "1924");
+        assert_eq!(eval("=DAY(-1)"), "#NUM!");
+    }
+
+    #[test]
+    fn resolves_formula_cells_at_absolute_positions() {
+        // 数式の範囲が C1 から始まっても、セル位置は絶対座標で引く。
+        assert_eq!(eval("=C1"), "3");
+        assert_eq!(eval("=D1"), "1x");
+        assert_eq!(eval("=B3"), "");
+    }
+
+    #[test]
+    fn implicit_intersection_uses_formula_anchor() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        let ast = Parser {
+            toks: lex("@A1:A3").unwrap(),
+            pos: 0,
+        }
+        .parse()
+        .unwrap();
+        book.anchor = Some((1, 0)); // A2
+        assert_eq!(book.eval_node(&ast, "data").unwrap().to_display(), "2");
+        // 1 行 1 列以外の 2 次元範囲は暗黙的交差できない
+        let block_ast = Parser {
+            toks: lex("@A1:B3").unwrap(),
+            pos: 0,
+        }
+        .parse()
+        .unwrap();
+        book.anchor = Some((0, 0));
+        assert!(matches!(
+            book.eval_node(&block_ast, "data").unwrap(),
+            Value::Error(e) if e == "#VALUE!"
+        ));
+        // 1 行の範囲は列で交差する（B 列なら B1）
+        let row_ast = Parser {
+            toks: lex("@A1:C1").unwrap(),
+            pos: 0,
+        }
+        .parse()
+        .unwrap();
+        book.anchor = Some((4, 1)); // B5
+        assert_eq!(
+            book.eval_node(&row_ast, "data").unwrap().to_display(),
+            "Hello"
+        );
     }
 
     #[test]

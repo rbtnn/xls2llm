@@ -37,7 +37,10 @@ xls2llm book.xlsm -e '=VLOOKUP(2,A1:B3,2,FALSE)' --sheet Data
 - `--no-vba` で VBA セクションを省略します。
 - `--no-formulas` で数式を省略し、キャッシュ値だけを出します。
 - `-e FORMULA` / `--expr FORMULA` で数式を評価して結果だけを出力します。`eval` サブコマンドでも同じです。
-  - セル参照・範囲・シート参照・名前定義・演算子・基本的な Excel 関数に対応します。
+  - セル参照・範囲・シート参照・3D 参照（`Sheet1:Sheet3!A1`）・名前定義・配列定数（`{1,2;3,4}`）・演算子・基本的な Excel 関数に対応します。
+  - 配列同士の演算は要素ごとに計算します（`{1,2}+1` → `{2,3}`）。`@範囲` は数式セルの位置で暗黙的交差します。
+  - `MATCH` / `VLOOKUP` の完全一致ではワイルドカード（`*` `?` `~`）を使えます。`INDEX` の行 0・列 0 は行全体・列全体を返します。
+  - 外部ブック参照（`[Book.xlsx]Sheet1!A1`）と構造化参照（`Table1[列]`）は外部データ・テーブル定義を読まないため `#REF!` になります。
   - キャッシュのない数式セルは依存関係をたどって再計算します。循環参照は `#REF!`、未対応関数は `#UNIMPLEMENT!` になります。
   - 対応関数の例: `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `IF`, `IFERROR`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `MOD`, `POWER`, `SQRT`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `LEN`, `LEFT`, `RIGHT`, `MID`, `TRIM`, `UPPER`, `LOWER`, `CONCATENATE`, `VALUE`, `SUBSTITUTE`, `REPLACE`, `VLOOKUP`, `INDEX`, `MATCH`, `ROWS`, `COLUMNS`, `DATE`, `YEAR`, `MONTH`, `DAY`, `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`, `ISNA`, `TRUE`, `FALSE`, `NA`, `PI`。
 
@@ -131,7 +134,7 @@ Option Explicit
 - `.xls` のフォームコントロールは BIFF8 の `OBJ` レコードから読みます。OptionButton のラベル文字列は汎用には取得しないため、連番と選択状態を出力します。
 - セルのコメント、結合セル、テーブル、入力規則、図形、ピボット、グラフは未実装です。
 - 数式エンジンは Excel の全関数・全表示形式を再現するものではありません。未対応関数は `#UNIMPLEMENT!` を返します。VBA のユーザー定義関数は評価できません。
-- セルにキャッシュ値がある場合はキャッシュを優先します。`TEXT` の表示形式や日付の 1900 年うるう年補正など、一部の Excel 互換仕様は簡易実装です。
+- セルにキャッシュ値がある場合はキャッシュを優先します。日付は 1900 年うるう年（シリアル 60 = 1900/2/29）を含む Excel のシリアル値に合わせています。`TEXT` 関数は未対応です（`#UNIMPLEMENT!`）。
 
 ## WebAssembly / 他プロジェクトからの利用
 
