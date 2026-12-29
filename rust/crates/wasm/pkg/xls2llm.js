@@ -2,8 +2,8 @@
 //
 // calamine 0.41 の依存（zip 9 の getrandom と cfb の web-time）が wasm32 向けに
 // wasm-bindgen の最小シムを要求する。読み取り専用の経路では呼ばれないので、
-// 未使用のインポートだけをスタブで埋める。未知のインポートが増えた場合は
-// 起動時に落として気付けるようにする。
+// 未使用のインポートだけをスタブで埋める。未知のインポートは読み込み時に、
+// スタブが実際に呼ばれた場合は実行時に例外にして気付けるようにする。
 const WINDGEN_STUBS = [
   /^__wbindgen_describe/, // 型記述用（wasm-bindgen の JS グルー専用）
   /^__wbindgen_object_drop_ref$/,
@@ -18,11 +18,9 @@ function wasmImports(module) {
     if (!WINDGEN_STUBS.some((re) => re.test(field))) {
       throw new Error(`xls2llm wasm: unexpected import ${name}.${field}`);
     }
-    (imports[name] ||= {})[field] = /__wbindgen_throw/.test(field)
-      ? () => {
-          throw new Error('xls2llm wasm: host throw');
-        }
-      : () => 0;
+    (imports[name] ||= {})[field] = () => {
+      throw new Error(`xls2llm wasm: unexpected host call ${name}.${field}`);
+    };
   }
   return imports;
 }

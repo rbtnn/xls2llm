@@ -170,7 +170,7 @@ const value = core.evalFormula(new Uint8Array(buf), '=SUM(A1:A10)', 'Sheet1');
 
 `msd-document-validator` では `readFormControls` と `parseWorkbook` を利用しています。
 
-`xls2llm.js` は wasm-bindgen のランタイムを使わずにインスタンス化します。calamine 0.41 の依存（`zip` 9 の `getrandom` と `cfb` の `web-time`）が wasm32 向けに wasm-bindgen の最小シムを要求するため、未使用のインポートだけをスタブで埋めています。未知のインポートが増えた場合は読み込み時に例外になります。
+`xls2llm.js` は wasm-bindgen のランタイムを使わずにインスタンス化します。calamine 0.41 の依存（`zip` 9 の `getrandom` と `cfb` の `web-time`）が wasm32 向けに wasm-bindgen の最小シムを要求するため、未使用のインポートだけをスタブで埋めています。未知のインポートが増えた場合は読み込み時に、スタブが呼ばれた場合は実行時に例外になります。
 
 ## VBA 静的解析
 

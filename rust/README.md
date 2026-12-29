@@ -62,7 +62,7 @@ const controls = core.readFormControls(bytes);
 const markdown = core.renderMarkdown(bytes);
 ```
 
-`xls2llm.js` は wasm-bindgen のランタイムを読み込まず、calamine 0.41 の依存（`zip` 9 の `getrandom`、`cfb` の `web-time`）が要求する未使用のインポートだけをスタブで埋めます。未知のインポートが増えた場合は読み込み時に例外になります。
+`xls2llm.js` は wasm-bindgen のランタイムを読み込まず、calamine 0.41 の依存（`zip` 9 の `getrandom`、`cfb` の `web-time`）が要求する未使用のインポートだけをスタブで埋めます。未知のインポートが増えた場合は読み込み時に、スタブが呼ばれた場合は実行時に例外になります。
 
 ## 出力
 
