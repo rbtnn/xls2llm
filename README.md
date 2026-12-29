@@ -48,6 +48,7 @@ xls2llm book.xlsm -e '=VLOOKUP(2,A1:B3,2,FALSE)' --sheet Data
   - 対応関数の例: `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `PRODUCT`, `MEDIAN`, `STDEV` / `STDEV.S` / `STDEV.P`, `VAR` / `VAR.S` / `VAR.P`, `SUMPRODUCT`, `COUNTBLANK`, `SUMIF` / `SUMIFS`, `COUNTIF` / `COUNTIFS`, `AVERAGEIF` / `AVERAGEIFS`, `IF`, `IFERROR`, `IFNA`, `IFS`, `SWITCH`, `CHOOSE`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `MOD`, `POWER`, `SQRT`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC`, `SIGN`, `EXP`, `LN`, `LOG`, `LOG10`, `LEN`, `LEFT`, `RIGHT`, `MID`, `TRIM`, `UPPER`, `LOWER`, `CONCATENATE`, `CONCAT`, `TEXTJOIN`, `FIND`, `SEARCH`, `EXACT`, `TEXT`, `VALUE`, `SUBSTITUTE`, `REPLACE`, `VLOOKUP`, `HLOOKUP`, `INDEX`, `MATCH`, `ROWS`, `COLUMNS`, `ROW`, `COLUMN`, `DATE`, `YEAR`, `MONTH`, `DAY`, `TIME`, `HOUR`, `MINUTE`, `SECOND`, `WEEKDAY`, `TODAY`, `NOW`, `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`, `ISNA`, `TRUE`, `FALSE`, `NA`, `PI`。
   - `TEXT` は数値（`0` / `#` / `,` / `.` / `%` / 前置・後置リテラル・`;` 区切りのセクション）と日付・時刻（`yyyy` `mm` `dd` `hh` `ss` など）の書式に対応します。
   - `TODAY` / `NOW` はネイティブでは現在時刻を返し、時計を持たない wasm32-unknown-unknown では `#VALUE!` になります。
+  - `IF` / `IFS` / `SWITCH` / `CHOOSE` / `IFERROR` / `IFNA` は選択されなかった枝を評価しません（短絡評価）。Excel の引数評価順とは完全には一致しません。
 
 ## 出力例
 
