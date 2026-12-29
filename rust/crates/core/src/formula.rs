@@ -132,6 +132,10 @@ enum Node {
     Unary(char, Box<Node>),
     Binary(String, Box<Node>, Box<Node>),
     Call(String, Vec<Node>),
+    /// 参照の和集合 `A1:A3,C1:C3`（括弧内・トップレベルのみ）。
+    Union(Vec<Node>),
+    /// 参照の交差 `A1:C3 B2:D4`（空白区切り）。
+    Intersect(Box<Node>, Box<Node>),
 }
 
 impl Drop for Node {
@@ -159,6 +163,11 @@ fn take_children(node: &mut Node, out: &mut Vec<Node>) {
             for row in rows {
                 out.append(row);
             }
+        }
+        Node::Union(items) => out.append(items),
+        Node::Intersect(left, right) => {
+            out.push(std::mem::replace(&mut **left, Node::Lit(Value::Empty)));
+            out.push(std::mem::replace(&mut **right, Node::Lit(Value::Empty)));
         }
         _ => {}
     }
@@ -194,16 +203,35 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$' || c == '.' || (c as u32) >= 0x80
 }
 
-fn lex(s: &str) -> Result<Vec<Tok>, String> {
+/// 字句解析の結果。`spaced[i]` はトークン i の直前に空白があったか（交差演算子の判定に使う）。
+#[derive(Debug)]
+struct Tokens {
+    toks: Vec<Tok>,
+    spaced: Vec<bool>,
+}
+
+fn lex(s: &str) -> Result<Tokens, String> {
     if s.len() > MAX_FORMULA_CHARS {
         return Err(LIMIT_ERROR.to_string());
     }
     let chars: Vec<char> = s.chars().collect();
-    let mut out = Vec::new();
+    let mut out: Vec<Tok> = Vec::new();
+    let mut spaced: Vec<bool> = Vec::new();
     let mut i = 0usize;
+    let mut had_space = false;
+    // 各トークンを、直前の空白有無と一緒に積む。
+    macro_rules! push_tok {
+        ($t:expr) => {{
+            let is_spaced = had_space;
+            had_space = false;
+            out.push($t);
+            spaced.push(is_spaced);
+        }};
+    }
     while i < chars.len() {
         let c = chars[i];
         if c.is_whitespace() {
+            had_space = true;
             i += 1;
             continue;
         }
@@ -227,7 +255,7 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                 v.push(chars[i]);
                 i += 1;
             }
-            out.push(Tok::Str(v));
+            push_tok!(Tok::Str(v));
             continue;
         }
         if c == '\'' {
@@ -246,7 +274,7 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                 v.push(chars[i]);
                 i += 1;
             }
-            out.push(Tok::Quote(v));
+            push_tok!(Tok::Quote(v));
             continue;
         }
         if c == '#' {
@@ -260,7 +288,7 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
             {
                 i += 1;
             }
-            out.push(Tok::Err(chars[start..i].iter().collect()));
+            push_tok!(Tok::Err(chars[start..i].iter().collect()));
             continue;
         }
         if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
@@ -290,7 +318,7 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                 }
             }
             let txt: String = chars[start..i].iter().collect();
-            out.push(Tok::Num(txt.parse().map_err(|_| "bad number".to_string())?));
+            push_tok!(Tok::Num(txt.parse().map_err(|_| "bad number".to_string())?));
             continue;
         }
         if is_word_start(c) {
@@ -299,7 +327,7 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
             while i < chars.len() && is_word_char(chars[i]) {
                 i += 1;
             }
-            out.push(Tok::Word(chars[start..i].iter().collect()));
+            push_tok!(Tok::Word(chars[start..i].iter().collect()));
             continue;
         }
         if i + 1 < chars.len() {
@@ -311,36 +339,43 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                 _ => None,
             };
             if let Some(op) = op {
-                out.push(Tok::Op(op.to_string()));
+                push_tok!(Tok::Op(op.to_string()));
                 i += 2;
                 continue;
             }
         }
         if "+-*/^&=<>%".contains(c) {
-            out.push(Tok::Op(c.to_string()));
+            push_tok!(Tok::Op(c.to_string()));
             i += 1;
             continue;
         }
-        out.push(Tok::Sym(c));
+        push_tok!(Tok::Sym(c));
         i += 1;
     }
     out.push(Tok::End);
-    Ok(out)
+    spaced.push(false);
+    Ok(Tokens { toks: out, spaced })
 }
 
 struct Parser {
     toks: Vec<Tok>,
+    spaced: Vec<bool>,
     pos: usize,
     depth: usize,
 }
 
 impl Parser {
-    fn new(toks: Vec<Tok>) -> Parser {
+    fn new(tokens: Tokens) -> Parser {
         Parser {
-            toks,
+            toks: tokens.toks,
+            spaced: tokens.spaced,
             pos: 0,
             depth: 0,
         }
+    }
+    /// 現在のトークンの直前に空白があったか。
+    fn current_spaced(&self) -> bool {
+        self.spaced.get(self.pos).copied().unwrap_or(false)
     }
     fn current(&self) -> &Tok {
         self.toks.get(self.pos).unwrap_or(&Tok::End)
@@ -354,11 +389,25 @@ impl Parser {
         if self.toks.len().saturating_sub(1) > MAX_FORMULA_TOKENS {
             return Err(LIMIT_ERROR.to_string());
         }
-        let n = self.parse_cmp()?;
+        // トップレベルでは `,` を参照の和集合（複数エリアの名前定義など）として扱う。
+        let n = self.parse_union()?;
         if !matches!(self.current(), Tok::End) {
             return Err(format!("unexpected token: {:?}", self.current()));
         }
         Ok(n)
+    }
+    /// 参照の和集合 `A1:A3,C1:C3`（括弧内とトップレベルのみ）。
+    fn parse_union(&mut self) -> Result<Node, String> {
+        let first = self.parse_cmp()?;
+        if !matches!(self.current(), Tok::Sym(',')) {
+            return Ok(first);
+        }
+        let mut items = vec![first];
+        while matches!(self.current(), Tok::Sym(',')) {
+            self.advance();
+            items.push(self.parse_cmp()?);
+        }
+        Ok(Node::Union(items))
     }
     fn parse_cmp(&mut self) -> Result<Node, String> {
         if self.depth >= MAX_FORMULA_DEPTH {
@@ -444,10 +493,30 @@ impl Parser {
             self.advance();
             n = Node::Unary('%', Box::new(n));
         }
+        // 交差演算子: 空白で区切られた参照 `A1:C3 B2:D4`。
+        while self.current_spaced() && self.starts_reference() {
+            let rhs = self.parse_primary()?;
+            n = Node::Intersect(Box::new(n), Box::new(rhs));
+        }
         for op in prefixes.into_iter().rev() {
             n = Node::Unary(op, Box::new(n));
         }
         Ok(n)
+    }
+    /// 現在のトークンが参照の開始（セル/列/シート参照）か。
+    fn starts_reference(&self) -> bool {
+        match self.current() {
+            Tok::Word(w) => {
+                parse_a1(w).is_some()
+                    || parse_col(w).is_some()
+                    || matches!(
+                        self.toks.get(self.pos + 1),
+                        Some(Tok::Sym('!')) | Some(Tok::Sym(':'))
+                    )
+            }
+            Tok::Quote(_) => matches!(self.toks.get(self.pos + 1), Some(Tok::Sym('!'))),
+            _ => false,
+        }
     }
     fn parse_primary(&mut self) -> Result<Node, String> {
         match self.current().clone() {
@@ -588,7 +657,7 @@ impl Parser {
             Tok::Sym('[') => self.parse_external_ref(),
             Tok::Sym('(') => {
                 self.advance();
-                let n = self.parse_cmp()?;
+                let n = self.parse_union()?;
                 if !matches!(self.current(), Tok::Sym(')')) {
                     return Err("expected ')'".to_string());
                 }
@@ -747,6 +816,33 @@ impl Parser {
     }
 }
 
+/// 0 は無制限（全行・全列）を表す。1 始まりの範囲に直す。
+fn axis_bounds(lo: u32, hi: u32) -> Option<(u32, u32)> {
+    if lo == 0 && hi == 0 {
+        None
+    } else {
+        Some((lo.max(1), if hi == 0 { u32::MAX } else { hi }))
+    }
+}
+
+/// 軸の交差。外側 `None` = 交差なし、内側 `None` = 無制限。
+fn intersect_axis(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<Option<(u32, u32)>> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let lo = x.0.max(y.0);
+            let hi = x.1.min(y.1);
+            if lo > hi {
+                None
+            } else {
+                Some(Some((lo, hi)))
+            }
+        }
+        (Some(x), None) => Some(Some(x)),
+        (None, Some(y)) => Some(Some(y)),
+        (None, None) => Some(None),
+    }
+}
+
 /// `'Sheet 1:Sheet 3'` のような 3D 参照のシート名を 2 つに分ける。
 fn split_sheet_range(s: &str) -> (String, Option<String>) {
     match s.split_once(':') {
@@ -868,7 +964,7 @@ impl FormulaBook {
                 return false;
             };
             match &ast {
-                Node::Ref(_) => return true,
+                Node::Ref(_) | Node::Union(_) | Node::Intersect(_, _) => return true,
                 Node::Name(inner) => current = inner.to_ascii_uppercase(),
                 _ => return false,
             }
@@ -1004,7 +1100,80 @@ impl FormulaBook {
                 binary_scalar(op, &a, &b)
             }
             Node::Call(name, args) => self.eval_call(name, args, sheet),
+            Node::Union(items) => {
+                let mut rows: Vec<Vec<Value>> = Vec::new();
+                for item in items {
+                    let v = self.eval_node(item, sheet)?;
+                    match v {
+                        Value::Error(e) => return Ok(Value::err(&e)),
+                        Value::Range(part) => {
+                            let cells: u64 = part.iter().map(|r| r.len() as u64).sum();
+                            self.charge_cells(cells)?;
+                            rows.extend(part);
+                        }
+                        other => {
+                            self.charge_cells(1)?;
+                            rows.push(vec![other]);
+                        }
+                    }
+                }
+                Ok(Value::Range(rows))
+            }
+            Node::Intersect(a, b) => {
+                if let (Node::Ref(ra), Node::Ref(rb)) = (&**a, &**b) {
+                    return self.intersect_refs(ra, rb, sheet);
+                }
+                // 参照以外（動的な範囲）は位置情報がないので #VALUE!。
+                let va = self.eval_node(a, sheet)?;
+                if let Some(code) = va.scalar_error() {
+                    return Ok(Value::err(&code));
+                }
+                let vb = self.eval_node(b, sheet)?;
+                if let Some(code) = vb.scalar_error() {
+                    return Ok(Value::err(&code));
+                }
+                Ok(Value::err("#VALUE!"))
+            }
         }
+    }
+
+    /// 参照同士の交差 `A1:C3 B2:D4`。重なりがなければ `#NULL!`。
+    fn intersect_refs(&mut self, a: &RefNode, b: &RefNode, sheet: &str) -> Result<Value, String> {
+        if a.sheet2.is_some() || b.sheet2.is_some() {
+            return Ok(Value::err("#VALUE!"));
+        }
+        let sh_a = a
+            .sheet
+            .as_deref()
+            .map(|s| self.normalize_sheet(s))
+            .unwrap_or_else(|| sheet.to_string());
+        let sh_b = b
+            .sheet
+            .as_deref()
+            .map(|s| self.normalize_sheet(s))
+            .unwrap_or_else(|| sheet.to_string());
+        if sh_a != sh_b {
+            return Ok(Value::err("#NULL!"));
+        }
+        let rows = match intersect_axis(axis_bounds(a.r1, a.r2), axis_bounds(b.r1, b.r2)) {
+            Some(v) => v,
+            None => return Ok(Value::err("#NULL!")),
+        };
+        let cols = match intersect_axis(axis_bounds(a.c1, a.c2), axis_bounds(b.c1, b.c2)) {
+            Some(v) => v,
+            None => return Ok(Value::err("#NULL!")),
+        };
+        let (r1, r2) = rows.unwrap_or((0, 0));
+        let (c1, c2) = cols.unwrap_or((0, 0));
+        let node = Node::Ref(RefNode {
+            sheet: a.sheet.clone(),
+            sheet2: None,
+            r1,
+            c1,
+            r2,
+            c2,
+        });
+        self.eval_node(&node, sheet)
     }
 
     fn get_cell(&mut self, sheet: &str, row: u32, col: u32) -> Result<Value, String> {
@@ -1418,7 +1587,7 @@ impl FormulaBook {
         let from_ref: Vec<bool> = args
             .iter()
             .map(|a| match a {
-                Node::Ref(_) => true,
+                Node::Ref(_) | Node::Union(_) | Node::Intersect(_, _) => true,
                 Node::Name(n) => self.name_is_reference(n),
                 _ => false,
             })
@@ -4112,6 +4281,41 @@ mod tests {
         assert_eq!(eval("=LOG(8,2)"), "3");
         assert_eq!(eval("=LOG10(100)"), "2");
         assert_eq!(eval("=STDEV(1)"), "#DIV/0!");
+    }
+
+    #[test]
+    fn reference_operators_union_and_intersection() {
+        // 和集合（括弧内のカンマ）
+        assert_eq!(eval("=SUM((A1:A3,C1:C3))"), "15");
+        assert_eq!(eval("=SUM((A1:A3,C1:C3),10)"), "25");
+        assert_eq!(eval("=COUNT((A1:A3,B1:B2))"), "3");
+        // 交差（空白区切りの参照）
+        assert_eq!(eval("=SUM(A1:C3 B1:B3)"), "0");
+        assert_eq!(eval("=SUM(A:A A1:A3)"), "6");
+        assert_eq!(eval("=A1:A3 C1:C3"), "#NULL!");
+        assert_eq!(eval("=Data!A1:A3 Other!A1:A2"), "#NULL!");
+        // 複数エリアの名前定義（トップレベルのカンマ）
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.names.insert(
+            "MULTI".to_string(),
+            "Data!$A$1:$A$3,Data!$C$1:$C$3".to_string(),
+        );
+        assert_eq!(
+            book.eval(Some("Data"), "=SUM(MULTI)").unwrap().to_display(),
+            "15"
+        );
+        // 和集合は連結した 1 つの範囲になるため、INDEX は先頭セルを返す
+        assert_eq!(
+            book.eval(Some("Data"), "=SUM(INDEX(MULTI,1))")
+                .unwrap()
+                .to_display(),
+            "1"
+        );
     }
 
     #[test]

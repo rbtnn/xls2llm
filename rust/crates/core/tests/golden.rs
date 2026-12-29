@@ -8,10 +8,12 @@ use std::path::PathBuf;
 use xls2llm_core::{parse_workbook_json, render_workbook, Options};
 
 const FIXTURES: &[&str] = &[
+    "chartsheet.xlsx",
     "csv.xlsx",
     "eval.xls",
     "eval.xlsb",
     "eval.xlsx",
+    "farformat.xlsx",
     "fullcol.xlsx",
     "graph.xlsx",
     "grid.xlsx",

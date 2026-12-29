@@ -38,13 +38,16 @@ xls2llm book.xlsm -e '=VLOOKUP(2,A1:B3,2,FALSE)' --sheet Data
 - `--no-formulas` で数式を省略し、キャッシュ値だけを出します。数式だけのセルもグリッドの範囲には含めます（セル位置を保つため）。
 - `-e FORMULA` / `--expr FORMULA` で数式を評価して結果だけを出力します。`eval` サブコマンドでも同じです。
   - セル参照・範囲・シート参照・3D 参照（`Sheet1:Sheet3!A1`）・名前定義・配列定数（`{1,2;3,4}`）・演算子・基本的な Excel 関数に対応します。
+  - 参照演算子に対応します：和集合 `(A1:A3,C1:C3)`（括弧内と、複数エリアの名前定義のトップレベル）、交差 `A1:C3 B2:D4`（空白区切り。重なりが無ければ `#NULL!`）。和集合は連結した 1 つの範囲になるため、`ROWS` / `INDEX` はエリア境界を区別しません。交差は参照同士のみ対応し、`INDEX(...) B2` のような動的な参照との交差は `#VALUE!` になります。
   - 配列同士の演算は要素ごとに計算します（`{1,2}+1` → `{2,3}`）。`@範囲` は数式セルの位置で暗黙的交差します。
   - `MATCH` / `VLOOKUP` の完全一致ではワイルドカード（`*` `?` `~`）を使えます。`INDEX` の行 0・列 0 は行全体・列全体を返します。
   - 外部ブック参照（`[Book.xlsx]Sheet1!A1`）と構造化参照（`Table1[列]`）は外部データ・テーブル定義を読まないため `#REF!` になります。
   - キャッシュのない数式セルは依存関係をたどって再計算します。循環参照は `#REF!`、未対応関数は `#UNIMPLEMENT!` になります。
   - 評価エラー（`#VALUE!` / `#DIV/0!` / `#NAME?` など）は値として出力します（終了コードは 0）。構文エラーやブック読み込み・出力書き込みの失敗は終了コード 1、引数の誤りは終了コード 2 です。
   - 評価制限（入れ子の深さ 256、トークン数 4096、数式の長さ 32,768 バイト、単一範囲 100 万セル、1 回の評価全体で累計 200 万セル）を超えた場合はエラー終了します（`#REF!` などの値にはせず、`IFERROR` でも捕捉できません）。3D 参照（`Sheet1:Sheet3!A1`）はシートごとに単一範囲の上限を、連結後の合計に累計上限を適用します。
-  - 対応関数の例: `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `IF`, `IFERROR`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `MOD`, `POWER`, `SQRT`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `LEN`, `LEFT`, `RIGHT`, `MID`, `TRIM`, `UPPER`, `LOWER`, `CONCATENATE`, `VALUE`, `SUBSTITUTE`, `REPLACE`, `VLOOKUP`, `INDEX`, `MATCH`, `ROWS`, `COLUMNS`, `DATE`, `YEAR`, `MONTH`, `DAY`, `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`, `ISNA`, `TRUE`, `FALSE`, `NA`, `PI`。
+  - 対応関数の例: `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `PRODUCT`, `MEDIAN`, `STDEV` / `STDEV.S` / `STDEV.P`, `VAR` / `VAR.S` / `VAR.P`, `SUMPRODUCT`, `COUNTBLANK`, `SUMIF` / `SUMIFS`, `COUNTIF` / `COUNTIFS`, `AVERAGEIF` / `AVERAGEIFS`, `IF`, `IFERROR`, `IFNA`, `IFS`, `SWITCH`, `CHOOSE`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `MOD`, `POWER`, `SQRT`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC`, `SIGN`, `EXP`, `LN`, `LOG`, `LOG10`, `LEN`, `LEFT`, `RIGHT`, `MID`, `TRIM`, `UPPER`, `LOWER`, `CONCATENATE`, `CONCAT`, `TEXTJOIN`, `FIND`, `SEARCH`, `EXACT`, `TEXT`, `VALUE`, `SUBSTITUTE`, `REPLACE`, `VLOOKUP`, `HLOOKUP`, `INDEX`, `MATCH`, `ROWS`, `COLUMNS`, `ROW`, `COLUMN`, `DATE`, `YEAR`, `MONTH`, `DAY`, `TIME`, `HOUR`, `MINUTE`, `SECOND`, `WEEKDAY`, `TODAY`, `NOW`, `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`, `ISNA`, `TRUE`, `FALSE`, `NA`, `PI`。
+  - `TEXT` は数値（`0` / `#` / `,` / `.` / `%` / 前置・後置リテラル・`;` 区切りのセクション）と日付・時刻（`yyyy` `mm` `dd` `hh` `ss` など）の書式に対応します。
+  - `TODAY` / `NOW` はネイティブでは現在時刻を返し、時計を持たない wasm32-unknown-unknown では `#VALUE!` になります。
 
 ## 出力例
 
@@ -136,8 +139,8 @@ Option Explicit
 - `.xls` のフォームコントロールは BIFF8 の `OBJ` レコードから読みます。OptionButton のラベル文字列は汎用には取得しないため、連番と選択状態を出力します。
 - セルのコメント、結合セル、テーブル、入力規則、図形、ピボット、グラフは未実装です。
 - 数式エンジンは Excel の全関数・全表示形式を再現するものではありません。未対応関数は `#UNIMPLEMENT!` を返します。VBA のユーザー定義関数は評価できません。
-- 数式の参照演算子（`UNION` の `,`、交差の空白）と R1C1 参照は未対応です。
-- セルにキャッシュ値がある場合はキャッシュを優先します。日付は 1900 年うるう年（シリアル 60 = 1900/2/29）を含む Excel のシリアル値に合わせています。`TEXT` 関数は未対応です（`#UNIMPLEMENT!`）。
+- R1C1 参照は未対応です。和集合・交差は参照演算子として対応していますが、和集合はエリア境界を保持しないため `ROWS` / `INDEX` や後続の交差には向きません。
+- セルにキャッシュ値がある場合はキャッシュを優先します。日付は 1900 年うるう年（シリアル 60 = 1900/2/29）を含む Excel のシリアル値に合わせています。
 
 ## WebAssembly / 他プロジェクトからの利用
 
