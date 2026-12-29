@@ -10,7 +10,10 @@ pub(crate) fn parse_a1(s: &str) -> Option<(u32, u32)> {
     let mut col = 0u32;
     let mut i = 0usize;
     while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-        col = col * 26 + (bytes[i].to_ascii_uppercase() - b'A' + 1) as u32;
+        // 長い英字列で u32 がオーバーフローしないように checked 演算を使う。
+        col = col
+            .checked_mul(26)?
+            .checked_add((bytes[i].to_ascii_uppercase() - b'A' + 1) as u32)?;
         i += 1;
     }
     if col == 0 || i == bytes.len() {
@@ -41,7 +44,9 @@ pub(crate) fn parse_col(s: &str) -> Option<u32> {
     }
     let mut col = 0u32;
     for b in t.bytes() {
-        col = col * 26 + (b.to_ascii_uppercase() - b'A' + 1) as u32;
+        col = col
+            .checked_mul(26)?
+            .checked_add((b.to_ascii_uppercase() - b'A' + 1) as u32)?;
     }
     Some(col)
 }
@@ -82,5 +87,8 @@ mod tests {
         assert_eq!(column_name(1), "A");
         assert_eq!(column_name(28), "AB");
         assert_eq!(column_name(16384), "XFD");
+        // 極端に長い英字列でもオーバーフローせず None になる
+        assert_eq!(parse_col("AAAAAAAAAAAAAAAAAAAAAAAA"), None);
+        assert_eq!(parse_a1("AAAAAAAAAAAAAAAAAAAAAAAA1"), None);
     }
 }

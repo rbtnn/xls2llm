@@ -5,6 +5,11 @@ use crate::error::Error;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
+/// 数式の入れ子（パーサ・評価）の上限。
+const MAX_FORMULA_DEPTH: usize = 128;
+/// 1 回の評価で展開するセル数の上限（巨大な範囲参照でのメモリ枯渇対策）。
+const MAX_RANGE_CELLS: u64 = 1_000_000;
+
 #[derive(Clone, Debug)]
 pub enum Value {
     Number(f64),
@@ -29,7 +34,14 @@ impl Value {
         }
     }
     fn is_error(&self) -> bool {
-        matches!(self.scalar(), Value::Error(_))
+        matches!(self, Value::Error(_))
+    }
+    /// スカラー（範囲なら左上）がエラーならそのコードを返す。
+    fn scalar_error(&self) -> Option<String> {
+        match self.scalar() {
+            Value::Error(e) => Some(e.clone()),
+            _ => None,
+        }
     }
     fn to_number(&self) -> Result<f64, String> {
         match self.scalar() {
@@ -260,9 +272,17 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn new(toks: Vec<Tok>) -> Parser {
+        Parser {
+            toks,
+            pos: 0,
+            depth: 0,
+        }
+    }
     fn current(&self) -> &Tok {
         self.toks.get(self.pos).unwrap_or(&Tok::End)
     }
@@ -279,6 +299,15 @@ impl Parser {
         Ok(n)
     }
     fn parse_cmp(&mut self) -> Result<Node, String> {
+        if self.depth >= MAX_FORMULA_DEPTH {
+            return Err("formula is too deeply nested".to_string());
+        }
+        self.depth += 1;
+        let result = self.parse_cmp_inner();
+        self.depth -= 1;
+        result
+    }
+    fn parse_cmp_inner(&mut self) -> Result<Node, String> {
         let mut left = self.parse_concat()?;
         while let Tok::Op(op) = self.current().clone() {
             if !["=", "<>", "<", "<=", ">", ">="].contains(&op.as_str()) {
@@ -478,6 +507,10 @@ impl Parser {
                         x => return Err(format!("unexpected token in array: {:?}", x)),
                     }
                 }
+                let width = rows.first().map(|r| r.len()).unwrap_or(0);
+                if width == 0 || rows.iter().any(|r| r.len() != width) {
+                    return Err("array rows must have the same length".to_string());
+                }
                 Ok(Node::Array(rows))
             }
             // 外部ブック参照: `[Book1.xlsx]Sheet1!A1` / `[1]Sheet1!A1` / `[Book]Name`
@@ -665,6 +698,10 @@ pub struct FormulaBook {
     evaluating: HashSet<(String, u32, u32)>,
     /// 評価中の数式セルの位置（`@` の暗黙的交差に使う）。
     anchor: Option<(u32, u32)>,
+    /// 評価中の定義名（循環参照の検出）。
+    evaluating_names: HashSet<String>,
+    /// eval_node の入れ子の深さ。
+    depth: usize,
 }
 
 impl FormulaBook {
@@ -704,6 +741,8 @@ impl FormulaBook {
             cache: HashMap::new(),
             evaluating: HashSet::new(),
             anchor: None,
+            evaluating_names: HashSet::new(),
+            depth: 0,
         })
     }
 
@@ -723,12 +762,10 @@ impl FormulaBook {
         if expr.is_empty() {
             return Err("empty expression".to_string());
         }
-        let mut parser = Parser {
-            toks: lex(expr)?,
-            pos: 0,
-        };
+        let mut parser = Parser::new(lex(expr)?);
         let node = parser.parse()?;
         self.anchor = None;
+        self.depth = 0;
         self.eval_node(&node, &sheet_name)
     }
 
@@ -741,6 +778,16 @@ impl FormulaBook {
     }
 
     fn eval_node(&mut self, node: &Node, sheet: &str) -> Result<Value, String> {
+        if self.depth >= MAX_FORMULA_DEPTH {
+            return Ok(Value::err("#VALUE!"));
+        }
+        self.depth += 1;
+        let result = self.eval_node_inner(node, sheet);
+        self.depth -= 1;
+        excel_or_ok(result)
+    }
+
+    fn eval_node_inner(&mut self, node: &Node, sheet: &str) -> Result<Value, String> {
         match node {
             Node::Lit(v) => Ok(v.clone()),
             Node::Ref(r) => {
@@ -767,15 +814,23 @@ impl FormulaBook {
             }
             Node::Name(n) => {
                 let key = n.to_ascii_uppercase();
-                if let Some(formula) = self.names.get(&key).cloned() {
-                    let text = formula.trim().trim_start_matches('=').to_string();
-                    if let Ok(mut p) = lex(&text).map(|t| Parser { toks: t, pos: 0 }) {
-                        if let Ok(ast) = p.parse() {
-                            return self.eval_node(&ast, sheet);
+                if !self.evaluating_names.insert(key.clone()) {
+                    // 定義名の循環参照
+                    return Ok(Value::err("#REF!"));
+                }
+                let result = match self.names.get(&key).cloned() {
+                    Some(formula) => {
+                        let text = formula.trim().trim_start_matches('=').to_string();
+                        let parsed = lex(&text).and_then(|toks| Parser::new(toks).parse());
+                        match parsed {
+                            Ok(ast) => self.eval_node(&ast, sheet),
+                            Err(_) => Ok(Value::err("#NAME?")),
                         }
                     }
-                }
-                Ok(Value::err("#NAME?"))
+                    None => Ok(Value::err("#NAME?")),
+                };
+                self.evaluating_names.remove(&key);
+                result
             }
             Node::Array(rows) => {
                 let mut out = Vec::new();
@@ -795,10 +850,15 @@ impl FormulaBook {
                         return Ok(self.implicit_intersection(r, sheet));
                     }
                     let v = self.eval_node(arg, sheet)?;
-                    if matches!(v, Value::Range(_)) {
-                        return Ok(Value::err("#VALUE!"));
-                    }
-                    return Ok(v);
+                    // 配列値（配列定数など）への `@` は左上の要素を返す。
+                    return Ok(match v {
+                        Value::Range(rows) => rows
+                            .first()
+                            .and_then(|r| r.first())
+                            .cloned()
+                            .unwrap_or(Value::Empty),
+                        other => other,
+                    });
                 }
                 let v = self.eval_node(arg, sheet)?;
                 if v.is_error() {
@@ -853,7 +913,7 @@ impl FormulaBook {
                 let res = {
                     let text = f.trim().trim_start_matches('=').to_string();
                     let parsed = lex(&text).and_then(|t| {
-                        let mut p = Parser { toks: t, pos: 0 };
+                        let mut p = Parser::new(t);
                         p.parse()
                     });
                     match parsed {
@@ -902,6 +962,13 @@ impl FormulaBook {
         let c1 = c1.unwrap_or(0);
         let r2 = r2.unwrap_or(max_r);
         let c2 = c2.unwrap_or(max_c);
+        if r2 < r1 || c2 < c1 {
+            return Value::Range(Vec::new());
+        }
+        let cells = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
+        if cells > MAX_RANGE_CELLS {
+            return Value::err("#REF!");
+        }
         let mut rows = Vec::new();
         for r in r1..=r2 {
             let mut row = Vec::new();
@@ -940,14 +1007,21 @@ impl FormulaBook {
         let cc1 = if c1 == 0 { None } else { Some(c1 - 1) };
         let rr2 = if r2 == 0 { None } else { Some(r2 - 1) };
         let cc2 = if c2 == 0 { None } else { Some(c2 - 1) };
-        let mut rows = Vec::new();
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let mut cells: u64 = 0;
         for name in names {
             let key = name.to_ascii_lowercase();
             if !self.sheets.contains_key(&key) {
                 return Value::err("#REF!");
             }
             match self.get_range(&key, rr1, cc1, rr2, cc2) {
-                Value::Range(part) => rows.extend(part),
+                Value::Range(part) => {
+                    cells += part.iter().map(|r| r.len() as u64).sum::<u64>();
+                    if cells > MAX_RANGE_CELLS {
+                        return Value::err("#REF!");
+                    }
+                    rows.extend(part);
+                }
                 _ => return Value::err("#REF!"),
             }
         }
@@ -999,8 +1073,8 @@ impl FormulaBook {
                 return Ok(Value::err("#VALUE!"));
             }
             let cond = self.eval_node(&args[0], sheet)?;
-            if cond.is_error() {
-                return Ok(cond);
+            if let Some(code) = cond.scalar_error() {
+                return Ok(Value::err(&code));
             }
             if cond.to_bool()? {
                 return self.eval_node(&args[1], sheet);
@@ -1016,7 +1090,7 @@ impl FormulaBook {
                 return Ok(Value::err("#VALUE!"));
             }
             let v = self.eval_node(&args[0], sheet)?;
-            if v.is_error() {
+            if v.scalar_error().is_some() {
                 return self.eval_node(&args[1], sheet);
             }
             return Ok(v);
@@ -1026,14 +1100,23 @@ impl FormulaBook {
         for a in args {
             vals.push(self.eval_node(a, sheet)?);
         }
-        if vals.iter().any(|v| v.is_error()) {
-            for v in &vals {
-                if v.is_error() {
-                    return Ok(v.clone());
-                }
+        // 集計・論理関数は範囲内のエラーを自前で扱う（COUNT/COUNTA は無視、
+        // SUM/AVERAGE/MIN/MAX/AND/OR は Value::Error として返す）。
+        let range_error_tolerant = matches!(
+            fn_name.as_str(),
+            "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" | "AND" | "OR"
+        );
+        if !range_error_tolerant {
+            if let Some(code) = vals.iter().find_map(|v| v.scalar_error()) {
+                return Ok(Value::err(&code));
             }
         }
-        let flat = flatten_args(&vals);
+        // 参照（セル・名前定義）由来の引数は範囲と同じ扱いにする（SUM(A1) の文字列を無視）。
+        let from_ref: Vec<bool> = args
+            .iter()
+            .map(|a| matches!(a, Node::Ref(_) | Node::Name(_)))
+            .collect();
+        let flat = flatten_args_with(&vals, &from_ref);
         call_function(&fn_name, &vals, &flat)
     }
 }
@@ -1244,22 +1327,26 @@ fn text(name: &str, vals: &[Value]) -> Result<Value, String> {
                 }
                 let start_f = vals[1].to_number()?;
                 let len_f = vals[2].to_number()?;
-                if start_f < 1.0 || len_f < 0.0 {
+                if !start_f.is_finite() || !len_f.is_finite() || start_f < 1.0 || len_f < 0.0 {
                     return Ok(Value::err("#VALUE!"));
                 }
-                let start = start_f as usize - 1;
+                let start = (start_f as usize).saturating_sub(1);
                 let len = len_f as usize;
-                let end = (start + len).min(chars.len());
                 if start >= chars.len() {
                     return Ok(Value::Text(String::new()));
                 }
+                let end = start.saturating_add(len).min(chars.len());
                 return Ok(Value::Text(chars[start..end].iter().collect()));
             }
-            let n = if vals.len() >= 2 {
-                vals[1].to_number()? as usize
+            let n_f = if vals.len() >= 2 {
+                vals[1].to_number()?
             } else {
-                1
+                1.0
             };
+            if !n_f.is_finite() || n_f < 0.0 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let n = n_f as usize;
             if n > chars.len() {
                 return Ok(Value::Text(s));
             }
@@ -1314,13 +1401,16 @@ fn text(name: &str, vals: &[Value]) -> Result<Value, String> {
             if start_f < 1.0 || count_f < 0.0 {
                 return Ok(Value::err("#VALUE!"));
             }
+            if !start_f.is_finite() || !count_f.is_finite() {
+                return Ok(Value::err("#VALUE!"));
+            }
             let start = (start_f as usize).saturating_sub(1);
             let count = count_f as usize;
             let mut out = String::new();
             if start < chars.len() {
                 out.extend(chars[..start].iter());
                 out.push_str(&new);
-                let end = (start + count).min(chars.len());
+                let end = start.saturating_add(count).min(chars.len());
                 out.extend(chars[end..].iter());
             } else {
                 out.extend(chars.iter());
@@ -1366,12 +1456,18 @@ fn lookup(name: &str, vals: &[Value]) -> Result<Value, String> {
             if vals.len() < 2 {
                 return Ok(Value::err("#VALUE!"));
             }
-            let row = vals[1].to_number()? as usize;
-            let col = if vals.len() >= 3 {
-                vals[2].to_number()? as usize
+            let row_f = vals[1].to_number()?;
+            let col_f = if vals.len() >= 3 {
+                vals[2].to_number()?
             } else {
-                1
+                1.0
             };
+            // 負数・非有限は #VALUE!（usize へ変換すると 0 になり行・列全体扱いになるため）。
+            if !row_f.is_finite() || !col_f.is_finite() || row_f < 0.0 || col_f < 0.0 {
+                return Ok(Value::err("#VALUE!"));
+            }
+            let row = row_f as usize;
+            let col = col_f as usize;
             match &vals[0] {
                 Value::Range(rows) => {
                     // 行 0 は列全体、列 0 は行全体を返す（Excel と同じ）。
@@ -1481,9 +1577,20 @@ fn date(name: &str, vals: &[Value]) -> Result<Value, String> {
             if vals.len() < 3 {
                 return Ok(Value::err("#VALUE!"));
             }
-            let y = vals[0].to_number()? as i64;
-            let m = vals[1].to_number()? as i64;
-            let d = vals[2].to_number()? as i64;
+            let y_f = vals[0].to_number()?;
+            let m_f = vals[1].to_number()?;
+            let d_f = vals[2].to_number()?;
+            if !y_f.is_finite()
+                || !m_f.is_finite()
+                || !d_f.is_finite()
+                || m_f.abs() > 1.0e6
+                || d_f.abs() > 1.0e6
+            {
+                return Ok(Value::err("#NUM!"));
+            }
+            let y = y_f.trunc() as i64;
+            let m = m_f.trunc() as i64;
+            let d = d_f.trunc() as i64;
             // Excel は 0〜1899 の年を 1900 加算する。
             let y = if (0..1900).contains(&y) { y + 1900 } else { y };
             let (y, m) = {
@@ -1515,10 +1622,12 @@ fn date(name: &str, vals: &[Value]) -> Result<Value, String> {
             Ok(Value::Number(serial as f64))
         }
         _ => {
-            let serial = first_arg(vals).to_number()?.floor() as i64;
-            if serial < 0 {
+            let serial_f = first_arg(vals).to_number()?;
+            // Excel のシリアル値の範囲（1900/1/0〜9999/12/31）を外れたら #NUM!。
+            if !serial_f.is_finite() || !(0.0..=2_958_465.0).contains(&serial_f) {
                 return Ok(Value::err("#NUM!"));
             }
+            let serial = serial_f.floor() as i64;
             let (y, m, d) = serial_to_ymd(serial);
             Ok(Value::Number(match name {
                 "YEAR" => y,
@@ -1556,8 +1665,14 @@ struct ArgValue {
 }
 
 fn flatten_args(vals: &[Value]) -> Vec<ArgValue> {
+    flatten_args_with(vals, &[])
+}
+
+/// `from_ref[i]` が true の引数（セル参照・名前定義）は範囲由来として扱う。
+fn flatten_args_with(vals: &[Value], from_ref: &[bool]) -> Vec<ArgValue> {
     let mut out = Vec::new();
-    for v in vals {
+    for (i, v) in vals.iter().enumerate() {
+        let is_ref = from_ref.get(i).copied().unwrap_or(false);
         match v {
             Value::Range(rows) => {
                 for r in rows {
@@ -1571,7 +1686,7 @@ fn flatten_args(vals: &[Value]) -> Vec<ArgValue> {
             }
             _ => out.push(ArgValue {
                 value: v.clone(),
-                from_range: false,
+                from_range: is_ref,
             }),
         }
     }
@@ -1634,6 +1749,14 @@ fn serial_to_ymd(serial: i64) -> (i64, i64, i64) {
     }
     let z = days + days_from_civil(1899, 12, 31);
     civil_from_days(z)
+}
+
+/// `#VALUE!` などの Excel エラーは `Err` ではなく `Value::Error` として返す。
+fn excel_or_ok(result: Result<Value, String>) -> Result<Value, String> {
+    match result {
+        Err(e) if e.starts_with('#') => Ok(Value::err(&e)),
+        other => other,
+    }
 }
 
 fn unary_scalar(op: char, v: &Value) -> Result<Value, String> {
@@ -1724,13 +1847,25 @@ fn binary_elementwise(op: &str, a: &Value, b: &Value) -> Value {
             }
             let rows = rows_a.max(rows_b);
             let cols = cols_a.max(cols_b);
+            if (rows as u64).saturating_mul(cols as u64) > MAX_RANGE_CELLS {
+                return Value::err("#REF!");
+            }
+            // 不揃いな配列でも添字が範囲外にならないよう get で取り出す。
+            let pick = |m: &[Vec<Value>], single_row: bool, single_col: bool, r: usize, c: usize| {
+                let rr = if single_row { 0 } else { r };
+                let cc = if single_col { 0 } else { c };
+                m.get(rr)
+                    .and_then(|row| row.get(cc))
+                    .cloned()
+                    .unwrap_or_else(|| Value::err("#N/A"))
+            };
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {
                 let mut row = Vec::with_capacity(cols);
                 for c in 0..cols {
-                    let x = &ra[if rows_a == 1 { 0 } else { r }][if cols_a == 1 { 0 } else { c }];
-                    let y = &rb[if rows_b == 1 { 0 } else { r }][if cols_b == 1 { 0 } else { c }];
-                    row.push(scalar_op(x, y));
+                    let x = pick(ra, rows_a == 1, cols_a == 1, r, c);
+                    let y = pick(rb, rows_b == 1, cols_b == 1, r, c);
+                    row.push(scalar_op(&x, &y));
                 }
                 out.push(row);
             }
@@ -1940,12 +2075,78 @@ mod tests {
         assert_eq!(eval("=COUNTA(B1:B3)"), "2");
         assert_eq!(eval("=SUM(\"5\")"), "5");
         assert_eq!(eval("=COUNT(\"5\")"), "1");
+        // Excel のエラーは値として返る（IFERROR で捕捉できる）。
+        assert_eq!(eval("=SUM(1,\"a\")"), "#VALUE!");
+        // 単一セル参照も範囲由来（types.xlsx の A1 は文字列 "02"）。
+        let types = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/types.xlsx"
+        ))
+        .expect("fixture");
+        assert_eq!(
+            eval_formula(&types, Some("Types"), "=SUM(A1)").unwrap(),
+            "0"
+        );
+        assert_eq!(
+            eval_formula(&types, Some("Types"), "=SUM(A1:A2)").unwrap(),
+            "2"
+        );
+    }
+
+    #[test]
+    fn range_errors_follow_excel_semantics() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsb"
+        ))
+        .expect("fixture");
+        // E3 と E7 が #NAME?（E4=15, E8=0.08）。COUNT は数えるだけ。
+        assert_eq!(
+            eval_formula(&bytes, Some("Named Ranges"), "=COUNT(E3:E8)").unwrap(),
+            "2"
+        );
+        // 範囲内のエラーは SUM で伝播するが、IFERROR が捕捉できる。
+        assert_eq!(
+            eval_formula(&bytes, Some("Named Ranges"), "=SUM(E2:E8)").unwrap(),
+            "#NAME?"
+        );
+        assert_eq!(
+            eval_formula(&bytes, Some("Named Ranges"), "=IFERROR(SUM(E2:E8),0)").unwrap(),
+            "0"
+        );
+    }
+
+    #[test]
+    fn rejects_ragged_arrays_and_deep_nesting() {
         let bytes = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../tests/fixtures/eval.xlsx"
         ))
         .expect("fixture");
-        assert!(eval_formula(&bytes, Some("Data"), "=SUM(1,\"a\")").is_err());
+        assert!(eval_formula(&bytes, Some("Data"), "={1,2;3}").is_err());
+        let deep = format!("{}1{}", "(".repeat(500), ")".repeat(500));
+        assert!(eval_formula(&bytes, Some("Data"), &deep).is_err());
+        // 形状が合わない配列同士は #N/A
+        assert_eq!(eval("={1,2;3,4}+{1,2,3;4,5,6}"), "#N/A");
+        // @ は配列の左上を返す
+        assert_eq!(eval("=@{1,2}"), "1");
+        // INDEX の負数は #VALUE!
+        assert_eq!(eval("=SUM(INDEX(A1:B3,-1,1))"), "#VALUE!");
+        // 巨大な範囲は展開せず #REF!
+        assert_eq!(eval("=SUM(A1:XFD1048576)"), "#REF!");
+    }
+
+    #[test]
+    fn detects_cyclic_defined_names() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.names.insert("LOOP".to_string(), "=LOOP".to_string());
+        let v = book.eval(Some("Data"), "=LOOP").unwrap();
+        assert!(matches!(v, Value::Error(e) if e == "#REF!"));
     }
 
     #[test]
@@ -1976,19 +2177,13 @@ mod tests {
         ))
         .expect("fixture");
         let mut book = FormulaBook::open(&bytes).unwrap();
-        let ast = Parser {
-            toks: lex("@A1:A3").unwrap(),
-            pos: 0,
-        }
+        let ast = Parser::new(lex("@A1:A3").unwrap())
         .parse()
         .unwrap();
         book.anchor = Some((1, 0)); // A2
         assert_eq!(book.eval_node(&ast, "data").unwrap().to_display(), "2");
         // 1 行 1 列以外の 2 次元範囲は暗黙的交差できない
-        let block_ast = Parser {
-            toks: lex("@A1:B3").unwrap(),
-            pos: 0,
-        }
+        let block_ast = Parser::new(lex("@A1:B3").unwrap())
         .parse()
         .unwrap();
         book.anchor = Some((0, 0));
@@ -1997,10 +2192,7 @@ mod tests {
             Value::Error(e) if e == "#VALUE!"
         ));
         // 1 行の範囲は列で交差する（B 列なら B1）
-        let row_ast = Parser {
-            toks: lex("@A1:C1").unwrap(),
-            pos: 0,
-        }
+        let row_ast = Parser::new(lex("@A1:C1").unwrap())
         .parse()
         .unwrap();
         book.anchor = Some((4, 1)); // B5
