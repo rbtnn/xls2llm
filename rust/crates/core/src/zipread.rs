@@ -622,7 +622,7 @@ mod tests {
 
     #[test]
     fn reads_zip64_entry_with_extended_eocd_data() {
-        // ZIP64 EOCD に拡張データ（宣言長 52）がある正常なアーカイブ。
+        // ZIP64 EOCD に拡張データ（固定部 44 + 拡張レコード 12 = 宣言長 56）がある正常なアーカイブ。
         let got = read_entry(SAMPLE_ZIP64_EXT, "xl/vbaProject.bin")
             .unwrap()
             .unwrap();
