@@ -411,11 +411,19 @@ impl Parser {
             self.advance();
             items.push(self.parse_intersect()?);
         }
+        // 入れ子の和集合 `(A1,(A2,A3))` は平坦化する。
+        let mut flat: Vec<Node> = Vec::new();
+        for n in items {
+            match &n {
+                Node::Union(inner) => flat.extend(inner.iter().cloned()),
+                _ => flat.push(n),
+            }
+        }
         // 和集合は参照（セル・範囲・交差・名前）だけを受け付ける。
-        if items.iter().any(|n| !is_reference_node(n)) {
+        if flat.iter().any(|n| !is_reference_node(n)) {
             return Err("union requires references".to_string());
         }
-        Ok(Node::Union(items))
+        Ok(Node::Union(flat))
     }
     /// 交差演算子: 空白で区切られた参照 `A1:C3 B2:D4`。
     fn parse_intersect(&mut self) -> Result<Node, String> {
@@ -599,7 +607,9 @@ impl Parser {
             }
             Tok::Word(w) => {
                 self.advance();
-                if matches!(self.current(), Tok::Sym('(')) && !self.current_spaced() {
+                if matches!(self.current(), Tok::Sym('('))
+                    && (!self.current_spaced() || is_known_function(&w.to_ascii_uppercase()))
+                {
                     self.advance();
                     let mut args = Vec::new();
                     let saved_sep = self.comma_is_separator;
@@ -932,6 +942,7 @@ fn axis_bounds(lo: u32, hi: u32) -> Option<(u32, u32)> {
 }
 
 /// 交差演算の結果。
+#[derive(Clone)]
 enum AreaResult {
     /// 参照として解決できた。
     Area(RefNode),
@@ -962,6 +973,105 @@ fn intersect_axis(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<Option
 }
 
 /// 参照演算子の対象になれるノードか（セル参照・交差・和集合・名前）。
+/// 関数名と `(` の間に空白があっても呼び出しとして扱う既知の関数か。
+/// （`SUM (1)` は呼び出し、`A1 (A1)` は交差として扱う）
+fn is_known_function(name: &str) -> bool {
+    let n = name.trim_start_matches("_XLFN.");
+    matches!(
+        n,
+        "SUM"
+            | "AVERAGE"
+            | "MIN"
+            | "MAX"
+            | "COUNT"
+            | "COUNTA"
+            | "PRODUCT"
+            | "MEDIAN"
+            | "STDEV"
+            | "STDEV.S"
+            | "STDEV.P"
+            | "VAR"
+            | "VAR.S"
+            | "VAR.P"
+            | "SUMPRODUCT"
+            | "COUNTBLANK"
+            | "SUMIF"
+            | "SUMIFS"
+            | "COUNTIF"
+            | "COUNTIFS"
+            | "AVERAGEIF"
+            | "AVERAGEIFS"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "ABS"
+            | "INT"
+            | "SQRT"
+            | "MOD"
+            | "POWER"
+            | "ROUND"
+            | "ROUNDUP"
+            | "ROUNDDOWN"
+            | "TRUNC"
+            | "SIGN"
+            | "EXP"
+            | "LN"
+            | "LOG"
+            | "LOG10"
+            | "LEN"
+            | "TRIM"
+            | "UPPER"
+            | "LOWER"
+            | "VALUE"
+            | "LEFT"
+            | "RIGHT"
+            | "MID"
+            | "CONCATENATE"
+            | "SUBSTITUTE"
+            | "REPLACE"
+            | "TEXT"
+            | "CONCAT"
+            | "TEXTJOIN"
+            | "FIND"
+            | "SEARCH"
+            | "EXACT"
+            | "ISBLANK"
+            | "ISNUMBER"
+            | "ISTEXT"
+            | "ISERROR"
+            | "ISNA"
+            | "ROWS"
+            | "COLUMNS"
+            | "INDEX"
+            | "MATCH"
+            | "VLOOKUP"
+            | "HLOOKUP"
+            | "DATE"
+            | "YEAR"
+            | "MONTH"
+            | "DAY"
+            | "TIME"
+            | "HOUR"
+            | "MINUTE"
+            | "SECOND"
+            | "WEEKDAY"
+            | "TODAY"
+            | "NOW"
+            | "TRUE"
+            | "FALSE"
+            | "NA"
+            | "PI"
+            | "IF"
+            | "IFERROR"
+            | "IFNA"
+            | "IFS"
+            | "SWITCH"
+            | "CHOOSE"
+            | "ROW"
+            | "COLUMN"
+    )
+}
+
 /// 数値を 1 始まりの行番号（1..=1,048,576 の整数）に変換する。
 fn row_number(n: f64) -> Option<u32> {
     if n.is_finite() && n.fract() == 0.0 && (1.0..=1_048_576.0).contains(&n) {
@@ -1004,6 +1114,8 @@ pub struct FormulaBook {
     evaluating_names: HashSet<String>,
     /// eval_node の入れ子の深さ。
     depth: usize,
+    /// 参照解決（`node_area`）の結果キャッシュ（定義名の再解決を避ける）。
+    area_cache: HashMap<(String, String), AreaResult>,
     /// この評価で展開したセル数の累計。
     expanded_cells: u64,
     /// 1 回の評価で展開できるセル数の上限（テストで小さくできる）。
@@ -1048,6 +1160,7 @@ impl FormulaBook {
             evaluating: HashSet::new(),
             anchor: None,
             evaluating_names: HashSet::new(),
+            area_cache: HashMap::new(),
             depth: 0,
             expanded_cells: 0,
             max_eval_cells: MAX_EVAL_CELLS,
@@ -1075,6 +1188,7 @@ impl FormulaBook {
         self.anchor = None;
         self.depth = 0;
         self.expanded_cells = 0;
+        self.area_cache.clear();
         self.eval_node(&node, &sheet_name)
     }
 
@@ -1246,21 +1360,34 @@ impl FormulaBook {
                     // まず参照として解決できるかを確認する（参照先セルのエラー値は
                     // 範囲の要素として保持し、参照自体のエラーだけを返す）。
                     match self.node_area(item, sheet)? {
-                        AreaResult::Area(r) => {
-                            if r.sheet2.is_none() {
-                                let sh = r
-                                    .sheet
-                                    .as_deref()
-                                    .map(|s| self.normalize_sheet(s))
-                                    .unwrap_or_else(|| sheet.to_string());
-                                if !self.sheets.contains_key(&sh) {
-                                    return Ok(Value::err("#REF!"));
-                                }
-                            }
-                        }
+                        AreaResult::Area(_) => {}
                         AreaResult::InvalidRef => return Ok(Value::err("#REF!")),
                         AreaResult::Empty => return Ok(Value::err("#NULL!")),
-                        AreaResult::NotRef => return Ok(Value::err("#VALUE!")),
+                        AreaResult::NotRef => {
+                            // 複数エリアの定義名はその範囲を連結する。
+                            // 参照でない値はエラーだけを伝播し、それ以外は #VALUE!。
+                            let union_name = match item {
+                                Node::Name(n) => self.name_is_reference(n)?,
+                                _ => false,
+                            };
+                            let v = self.eval_node(item, sheet)?;
+                            if union_name {
+                                match v {
+                                    Value::Range(part) => {
+                                        let cells: u64 = part.iter().map(|r| r.len() as u64).sum();
+                                        self.charge_cells(cells)?;
+                                        rows.extend(part);
+                                        continue;
+                                    }
+                                    Value::Error(e) => return Ok(Value::err(&e)),
+                                    _ => return Ok(Value::err("#VALUE!")),
+                                }
+                            }
+                            if let Some(code) = v.scalar_error() {
+                                return Ok(Value::err(&code));
+                            }
+                            return Ok(Value::err("#VALUE!"));
+                        }
                     }
                     let v = self.eval_node(item, sheet)?;
                     match v {
@@ -1374,6 +1501,8 @@ impl FormulaBook {
         if self.depth >= MAX_FORMULA_DEPTH {
             return Err(LIMIT_ERROR.to_string());
         }
+        // 参照解決の 1 ステップを予算に計上する（定義名の指数的な再解決を止める）。
+        self.charge_cells(1)?;
         self.depth += 1;
         let result = self.node_area_inner(node, sheet);
         self.depth -= 1;
@@ -1382,10 +1511,38 @@ impl FormulaBook {
 
     fn node_area_inner(&mut self, node: &Node, sheet: &str) -> Result<AreaResult, String> {
         match node {
-            Node::Ref(r) => Ok(AreaResult::Area(r.clone())),
+            Node::Ref(r) => {
+                // 存在しないシート（3D 参照は両端）を指す参照は無効参照。
+                // セルのエラー値と区別するため、セルを読む前に確定させる。
+                if let Some(end) = r.sheet2.as_deref() {
+                    let start = r.sheet.as_deref().unwrap_or(sheet);
+                    let known = |name: &str| {
+                        self.sheet_order
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(name))
+                    };
+                    if !known(start) || !known(end) {
+                        return Ok(AreaResult::InvalidRef);
+                    }
+                } else {
+                    let sh = r
+                        .sheet
+                        .as_deref()
+                        .map(|s| self.normalize_sheet(s))
+                        .unwrap_or_else(|| sheet.to_string());
+                    if !self.sheets.contains_key(&sh) {
+                        return Ok(AreaResult::InvalidRef);
+                    }
+                }
+                Ok(AreaResult::Area(r.clone()))
+            }
             Node::Intersect(a, b) => self.intersect_nodes(a, b, sheet),
             Node::Name(n) => {
                 let key = n.to_ascii_uppercase();
+                let cache_key = (key.clone(), sheet.to_string());
+                if let Some(hit) = self.area_cache.get(&cache_key) {
+                    return Ok(hit.clone());
+                }
                 if !self.evaluating_names.insert(key.clone()) {
                     return Ok(AreaResult::NotRef);
                 }
@@ -1403,6 +1560,9 @@ impl FormulaBook {
                     None => Ok(AreaResult::NotRef),
                 };
                 self.evaluating_names.remove(&key);
+                if let Ok(area) = &result {
+                    self.area_cache.insert(cache_key, area.clone());
+                }
                 result
             }
             _ => Ok(AreaResult::NotRef),
@@ -1463,14 +1623,8 @@ impl FormulaBook {
         Ok(v)
     }
 
-    fn get_range(
-        &mut self,
-        sheet: &str,
-        r1: Option<u32>,
-        c1: Option<u32>,
-        r2: Option<u32>,
-        c2: Option<u32>,
-    ) -> Result<Value, String> {
+    /// シートで使われている最大の (行, 列)（0 始まり）。空なら (0, 0)。
+    fn used_max(&self, sheet: &str) -> (u32, u32) {
         let mut max_r = 0u32;
         let mut max_c = 0u32;
         if let Some(m) = self.sheets.get(sheet) {
@@ -1483,6 +1637,45 @@ impl FormulaBook {
                 max_c = max_c.max(*c);
             }
         }
+        (max_r, max_c)
+    }
+
+    /// ノードが参照なら論理的な (行数, 列数) を返す（全列・全行参照はシート全体の寸法）。
+    fn node_logical_shape(
+        &mut self,
+        node: &Node,
+        sheet: &str,
+    ) -> Result<Option<(u64, u64)>, String> {
+        match self.node_area(node, sheet)? {
+            AreaResult::Area(r) => {
+                if r.sheet2.is_some() {
+                    return Ok(None);
+                }
+                let rows = if r.r1 == 0 || r.r2 == 0 {
+                    1_048_576u64
+                } else {
+                    (r.r1.max(r.r2) - r.r1.min(r.r2) + 1) as u64
+                };
+                let cols = if r.c1 == 0 || r.c2 == 0 {
+                    16_384u64
+                } else {
+                    (r.c1.max(r.c2) - r.c1.min(r.c2) + 1) as u64
+                };
+                Ok(Some((rows, cols)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn get_range(
+        &mut self,
+        sheet: &str,
+        r1: Option<u32>,
+        c1: Option<u32>,
+        r2: Option<u32>,
+        c2: Option<u32>,
+    ) -> Result<Value, String> {
+        let (max_r, max_c) = self.used_max(sheet);
         let r1 = r1.unwrap_or(0);
         let c1 = c1.unwrap_or(0);
         let r2 = r2.unwrap_or(max_r);
@@ -1782,67 +1975,94 @@ impl FormulaBook {
             }
         }
 
-        // COUNTBLANK は空白を数えるため、全列・全行参照を使用済み範囲に切り詰めると
-        // 値が狂う。論理的なセル数が上限を超えるなら評価制限エラーにする。
+        // COUNTBLANK は空白を数えるため、全列・全行参照の未使用セルも空白として
+        // 数える。論理的なセル数が上限を超える場合は評価制限エラーにする。
         if fn_name == "COUNTBLANK" && args.len() == 1 {
-            if let AreaResult::Area(r) = self.node_area(&args[0], sheet)? {
-                if r.sheet2.is_none() {
-                    let rows = if r.r1 == 0 || r.r2 == 0 {
-                        1_048_576u64
-                    } else {
-                        (r.r1.max(r.r2) - r.r1.min(r.r2) + 1) as u64
-                    };
-                    let cols = if r.c1 == 0 || r.c2 == 0 {
-                        16_384u64
-                    } else {
-                        (r.c1.max(r.c2) - r.c1.min(r.c2) + 1) as u64
-                    };
-                    if rows.saturating_mul(cols) > MAX_RANGE_CELLS {
-                        return Err(LIMIT_ERROR.to_string());
+            if let Some((rows, cols)) = self.node_logical_shape(&args[0], sheet)? {
+                let logical = rows.saturating_mul(cols);
+                // 論理セル数を予算に計上する（予算外なら評価制限エラー）。
+                self.charge_cells(logical)?;
+                let v = self.eval_node(&args[0], sheet)?;
+                let is_blank = |c: &Value| {
+                    matches!(c.scalar(), Value::Empty)
+                        || matches!(c.scalar(), Value::Text(t) if t.is_empty())
+                };
+                let mut non_blank = 0u64;
+                match &v {
+                    Value::Range(rows_v) => {
+                        for r in rows_v {
+                            for c in r {
+                                if !is_blank(c) {
+                                    non_blank += 1;
+                                }
+                            }
+                        }
+                    }
+                    Value::Error(e) => return Ok(Value::err(e)),
+                    other => {
+                        if !is_blank(other) {
+                            non_blank += 1;
+                        }
                     }
                 }
+                return Ok(Value::Number(logical.saturating_sub(non_blank) as f64));
             }
         }
 
         // SUMIF / AVERAGEIF の対象範囲が参照なら、条件範囲と同じ形状に左上から展開する。
+        // 形状は論理的な寸法（全列・全行参照はシート全体）で比べる。
         if (fn_name == "SUMIF" || fn_name == "AVERAGEIF") && args.len() >= 3 {
+            let crit_shape = self.node_logical_shape(&args[0], sheet)?;
             if let AreaResult::Area(r) = self.node_area(&args[2], sheet)? {
                 if r.sheet2.is_none() {
-                    let crit_range = self.eval_node(&args[0], sheet)?;
-                    let (rows, cols) = range_shape(&crit_range);
-                    let rows = rows.max(1) as u32;
-                    let cols = cols.max(1) as u32;
-                    // 全列参照（C:C）や全行参照は 1 行目・1 列目から展開する。
-                    let (r1, r2) = if r.r1 == 0 {
-                        (1, rows)
-                    } else {
-                        (r.r1, r.r1.saturating_add(rows - 1))
-                    };
-                    let (c1, c2) = if r.c1 == 0 {
-                        (1, cols)
-                    } else {
-                        (r.c1, r.c1.saturating_add(cols - 1))
-                    };
-                    let expanded = RefNode {
-                        sheet: r.sheet.clone(),
-                        sheet2: None,
-                        r1,
-                        c1,
-                        r2,
-                        c2,
-                    };
-                    let crit = self.eval_node(&args[1], sheet)?;
-                    if let Some(code) = crit.scalar_error() {
-                        return Ok(Value::err(&code));
+                    let target_shape = self.node_logical_shape(&args[2], sheet)?;
+                    // 論理形状が同じなら対象範囲をそのまま使う（C:C と C:C など）。
+                    if crit_shape.is_some() && crit_shape != target_shape {
+                        let (rows, cols) = crit_shape.unwrap_or((1, 1));
+                        let sh = r
+                            .sheet
+                            .as_deref()
+                            .map(|s| self.normalize_sheet(s))
+                            .unwrap_or_else(|| sheet.to_string());
+                        // 未使用セルは空白なので、対象シートの使用済み範囲までで足りる。
+                        let (used_r, used_c) = self.used_max(&sh);
+                        let rows = rows.min(used_r as u64 + 1).max(1) as u32;
+                        let cols = cols.min(used_c as u64 + 1).max(1) as u32;
+                        // 全列参照（C:C）や全行参照は 1 行目・1 列目から展開する。
+                        let (r1, r2) = if r.r1 == 0 {
+                            (1, rows)
+                        } else {
+                            (r.r1, r.r1.saturating_add(rows - 1))
+                        };
+                        let (c1, c2) = if r.c1 == 0 {
+                            (1, cols)
+                        } else {
+                            (r.c1, r.c1.saturating_add(cols - 1))
+                        };
+                        let expanded = RefNode {
+                            sheet: r.sheet.clone(),
+                            sheet2: None,
+                            r1,
+                            c1,
+                            r2,
+                            c2,
+                        };
+                        let crit_range = self.eval_node(&args[0], sheet)?;
+                        let crit = self.eval_node(&args[1], sheet)?;
+                        if let Some(code) = crit.scalar_error() {
+                            return Ok(Value::err(&code));
+                        }
+                        let target = self.eval_node(&Node::Ref(expanded), sheet)?;
+                        let vals2 = vec![crit_range, crit, target];
+                        let shapes2 = vec![crit_shape, None, crit_shape];
+                        return conditional(
+                            &fn_name,
+                            &vals2,
+                            &shapes2,
+                            &mut self.expanded_cells,
+                            self.max_eval_cells,
+                        );
                     }
-                    let target = self.eval_node(&Node::Ref(expanded), sheet)?;
-                    let vals2 = vec![crit_range, crit, target];
-                    return conditional(
-                        &fn_name,
-                        &vals2,
-                        &mut self.expanded_cells,
-                        self.max_eval_cells,
-                    );
                 }
             }
         }
@@ -1850,40 +2070,6 @@ impl FormulaBook {
         let mut vals = Vec::new();
         for a in args {
             vals.push(self.eval_node(a, sheet)?);
-        }
-        // 条件範囲が全列・全行参照で、空白に一致する条件は切り詰めると値が狂う。
-        if matches!(
-            fn_name.as_str(),
-            "SUMIF" | "COUNTIF" | "AVERAGEIF" | "SUMIFS" | "COUNTIFS" | "AVERAGEIFS"
-        ) {
-            let pairs: Vec<(usize, usize)> = match fn_name.as_str() {
-                "SUMIF" | "COUNTIF" | "AVERAGEIF" => vec![(0, 1)],
-                "COUNTIFS" => (0..vals.len() / 2).map(|k| (2 * k, 2 * k + 1)).collect(),
-                _ => (0..vals.len().saturating_sub(1) / 2)
-                    .map(|k| (1 + 2 * k, 2 + 2 * k))
-                    .collect(),
-            };
-            for (ri, ci) in pairs {
-                let counts_blanks = match vals.get(ci).map(|v| v.scalar()) {
-                    Some(Value::Empty) => true,
-                    Some(Value::Text(t)) => {
-                        let (op, rest) = split_criteria_op(t);
-                        op == "=" && rest.is_empty()
-                    }
-                    _ => false,
-                };
-                if !counts_blanks {
-                    continue;
-                }
-                if let Some(node) = args.get(ri) {
-                    if let AreaResult::Area(r) = self.node_area(node, sheet)? {
-                        if r.sheet2.is_none() && (r.r1 == 0 || r.r2 == 0 || r.c1 == 0 || r.c2 == 0)
-                        {
-                            return Err(LIMIT_ERROR.to_string());
-                        }
-                    }
-                }
-            }
         }
         // 集計・論理関数は範囲内のエラーを自前で扱う（COUNT/COUNTA は無視、
         // SUM/AVERAGE/MIN/MAX/AND/OR は Value::Error として返す）。
@@ -1935,6 +2121,32 @@ impl FormulaBook {
                 return Ok(Value::err(&code));
             }
         }
+        // 参照演算子や参照の定義名がエラー値そのものになった場合は、範囲内の
+        // エラー値（COUNT が無視する）とは区別して伝播する。
+        if !inspects_errors {
+            for (i, v) in vals.iter().enumerate() {
+                if let Some(code) = v.scalar_error() {
+                    let ref_expr = match args.get(i) {
+                        Some(Node::Union(_)) | Some(Node::Intersect(_, _)) => true,
+                        Some(Node::Name(n)) => self.name_is_reference(n)?,
+                        _ => false,
+                    };
+                    if ref_expr {
+                        return Ok(Value::err(&code));
+                    }
+                }
+            }
+        }
+        // 条件集計は論理形状（全列・全行参照はシート全体）で形状を検証する。
+        let mut logical_shapes: Vec<Option<(u64, u64)>> = Vec::new();
+        if matches!(
+            fn_name.as_str(),
+            "SUMIF" | "COUNTIF" | "AVERAGEIF" | "SUMIFS" | "COUNTIFS" | "AVERAGEIFS"
+        ) {
+            for a in args {
+                logical_shapes.push(self.node_logical_shape(a, sheet)?);
+            }
+        }
         // 参照（セル・定義名）由来の引数は範囲と同じ扱いにする（SUM(A1) の文字列を無視）。
         // 定義名は参照に解決されるものだけを参照扱いにする（定数の定義名は対象外）。
         let mut from_ref: Vec<bool> = Vec::with_capacity(args.len());
@@ -1984,6 +2196,7 @@ impl FormulaBook {
             &vals,
             &flat,
             &from_ref,
+            &logical_shapes,
             &mut self.expanded_cells,
             self.max_eval_cells,
         )
@@ -1996,6 +2209,7 @@ fn call_function(
     vals: &[Value],
     flat: &[ArgValue],
     from_ref: &[bool],
+    shapes: &[Option<(u64, u64)>],
     expanded: &mut u64,
     limit: u64,
 ) -> Result<Value, String> {
@@ -2004,7 +2218,7 @@ fn call_function(
         "MEDIAN" | "STDEV" | "STDEV.S" | "STDEV.P" | "VAR" | "VAR.S" | "VAR.P" => stats(name, flat),
         "SUMPRODUCT" | "COUNTBLANK" => stats_ranges(name, vals, expanded, limit),
         "SUMIF" | "SUMIFS" | "COUNTIF" | "COUNTIFS" | "AVERAGEIF" | "AVERAGEIFS" => {
-            conditional(name, vals, expanded, limit)
+            conditional(name, vals, shapes, expanded, limit)
         }
         "AND" | "OR" | "NOT" => logic(name, vals, flat),
         "ABS" | "INT" | "SQRT" | "MOD" | "POWER" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC"
@@ -2444,78 +2658,122 @@ fn cmp_fold(a: &str, b: &str) -> std::cmp::Ordering {
 fn conditional(
     name: &str,
     vals: &[Value],
+    shapes: &[Option<(u64, u64)>],
     expanded: &mut u64,
     limit: u64,
 ) -> Result<Value, String> {
-    let (target, pairs): (Option<&Value>, Vec<(&Value, &Value)>) = match name {
+    let (target_idx, pairs): (Option<usize>, Vec<(usize, usize)>) = match name {
         "COUNTIF" => {
             if vals.len() < 2 {
                 return Ok(Value::err("#VALUE!"));
             }
-            (None, vec![(&vals[0], &vals[1])])
+            (None, vec![(0, 1)])
         }
         "SUMIF" | "AVERAGEIF" => {
             if vals.len() < 2 {
                 return Ok(Value::err("#VALUE!"));
             }
-            let sum_range = vals.get(2).unwrap_or(&vals[0]);
-            (Some(sum_range), vec![(&vals[0], &vals[1])])
+            let sum_idx = if vals.len() > 2 { 2 } else { 0 };
+            (Some(sum_idx), vec![(0, 1)])
         }
         "COUNTIFS" => {
             if vals.len() < 2 || !vals.len().is_multiple_of(2) {
                 return Ok(Value::err("#VALUE!"));
             }
-            (None, vals.chunks(2).map(|c| (&c[0], &c[1])).collect())
+            (
+                None,
+                (0..vals.len() / 2).map(|k| (2 * k, 2 * k + 1)).collect(),
+            )
         }
         _ => {
             if vals.len() < 3 || !(vals.len() - 1).is_multiple_of(2) {
                 return Ok(Value::err("#VALUE!"));
             }
             (
-                Some(&vals[0]),
-                vals[1..].chunks(2).map(|c| (&c[0], &c[1])).collect(),
+                Some(0),
+                (0..(vals.len() - 1) / 2)
+                    .map(|k| (1 + 2 * k, 2 + 2 * k))
+                    .collect(),
             )
         }
     };
     // 条件そのもののエラーは照合前に伝播する。
-    for (_, crit) in &pairs {
-        if let Some(code) = crit.scalar_error() {
+    for &(_, ci) in &pairs {
+        if let Some(code) = vals[ci].scalar_error() {
             return Ok(Value::err(&code));
         }
     }
-    // 複数範囲の形状は一致していること（単一条件の対象範囲は呼び出し側で展開済み）。
-    let first = pairs[0].0;
-    if pairs.iter().any(|(r, _)| !shapes_equal(r, first)) {
+    // 形状は論理的な寸法（全列・全行参照はシート全体）で検証する。
+    let logical = |idx: usize| -> (u64, u64) {
+        match shapes.get(idx).copied().flatten() {
+            Some(s) => s,
+            None => {
+                let (r, c) = range_shape(&vals[idx]);
+                (r as u64, c as u64)
+            }
+        }
+    };
+    let first = logical(pairs[0].0);
+    if pairs.iter().any(|&(ri, _)| logical(ri) != first) {
         return Ok(Value::err("#VALUE!"));
     }
-    if let Some(t) = target {
-        if !shapes_equal(t, first) {
+    if let Some(t) = target_idx {
+        if logical(t) != first {
             return Ok(Value::err("#VALUE!"));
         }
     }
+    let logical_cells = first.0.saturating_mul(first.1);
     // 平坦化用の配列を確保する前に課金する。
-    let total: u64 = pairs.iter().map(|(r, _)| range_cell_count(r)).sum::<u64>()
-        + target.map(range_cell_count).unwrap_or(0);
+    let total: u64 = pairs
+        .iter()
+        .map(|&(ri, _)| range_cell_count(&vals[ri]))
+        .sum::<u64>()
+        + target_idx.map(|t| range_cell_count(&vals[t])).unwrap_or(0);
     charge(expanded, total, limit)?;
-    let cells: Vec<Vec<&Value>> = pairs.iter().map(|(r, _)| flatten_cells(r)).collect();
-    let target_cells = target.map(flatten_cells);
-    let n = cells[0].len();
-    if cells.iter().any(|c| c.len() != n)
-        || target_cells.as_ref().map(|t| t.len() != n).unwrap_or(false)
-    {
-        return Ok(Value::err("#VALUE!"));
-    }
+    let cells: Vec<Vec<&Value>> = pairs
+        .iter()
+        .map(|&(ri, _)| flatten_cells(&vals[ri]))
+        .collect();
+    let target_cells = target_idx.map(|t| flatten_cells(&vals[t]));
+    // 使用済みの範囲を走査する。全列・全行参照の未使用セルは空白として扱う。
+    let n = cells
+        .iter()
+        .map(|c| c.len())
+        .chain(target_cells.iter().map(|t| t.len()))
+        .max()
+        .unwrap_or(0)
+        .min(logical_cells as usize);
     // 条件は一度だけ解析する（ワイルドカードは演算子を除いた部分で作る）。
-    let criteria: Vec<Criterion> = pairs.iter().map(|(_, crit)| Criterion::new(crit)).collect();
+    let criteria: Vec<Criterion> = pairs
+        .iter()
+        .map(|&(_, ci)| Criterion::new(&vals[ci]))
+        .collect();
+    let blank = Value::Empty;
+    fn cell_at<'a>(c: &'a [&'a Value], i: usize, blank: &'a Value) -> &'a Value {
+        if i < c.len() {
+            c[i]
+        } else {
+            blank
+        }
+    }
+    // 未使用セル（空白）にも一致する条件なら、残りのセルをまとめて数える。
+    let blank_matches = criteria.iter().all(|c| c.matches(&blank));
     let mut count = 0usize;
     let mut sum = 0.0f64;
     let mut nums = 0usize;
+    if blank_matches && logical_cells > n as u64 {
+        charge(expanded, logical_cells, limit)?;
+        if matches!(name, "COUNTIF" | "COUNTIFS") {
+            count += (logical_cells - n as u64) as usize;
+        }
+    }
     for i in 0..n {
         let mut ok = true;
         for (k, crit) in criteria.iter().enumerate() {
+            let cell = cell_at(&cells[k], i, &blank);
             // 照合ステップを予算に課金する。
-            charge(expanded, crit.steps(cells[k][i]), limit)?;
-            if !crit.matches(cells[k][i]) {
+            charge(expanded, crit.steps(cell), limit)?;
+            if !crit.matches(cell) {
                 ok = false;
                 break;
             }
@@ -2525,7 +2783,7 @@ fn conditional(
         }
         match &target_cells {
             None => count += 1,
-            Some(t) => match t[i].scalar() {
+            Some(t) => match cell_at(t, i, &blank).scalar() {
                 Value::Error(e) => return Err(e.clone()),
                 Value::Number(x) => {
                     sum += x;
@@ -2787,6 +3045,9 @@ fn is_date_format(fmt: &str) -> bool {
     has_date_letter && !has_placeholder
 }
 
+/// 小数秒（`ss.000`）として扱う最大桁数。
+const MAX_FRAC_DIGITS: usize = 9;
+
 /// 日付・時刻の書式（yyyy/mm/dd, h:mm, mm/dd など）を適用する。
 fn format_date(serial: f64, fmt: &str) -> Option<String> {
     let chars: Vec<char> = fmt.chars().collect();
@@ -2812,7 +3073,8 @@ fn format_date(serial: f64, fmt: &str) -> Option<String> {
                         while i + 1 + k < chars.len() && chars[i + 1 + k] == '0' {
                             k += 1;
                         }
-                        frac_digits = frac_digits.max(k);
+                        // 桁数は 9 までに制限する（i64 の桁あふれ防止）。
+                        frac_digits = frac_digits.max(k.min(MAX_FRAC_DIGITS));
                     }
                 }
                 _ => i += 1,
@@ -2820,9 +3082,9 @@ fn format_date(serial: f64, fmt: &str) -> Option<String> {
         }
     }
     let scale_i = 10i64.pow(frac_digits as u32);
+    let per_day = 86400i64.saturating_mul(scale_i);
     let mut day = serial.floor() as i64;
     let mut units = ((serial - serial.floor()) * 86400.0 * scale_i as f64).round() as i64;
-    let per_day = 86400 * scale_i;
     // 秒の丸めで翌日へ繰り上がった結果が Excel の上限を超えたら無効。
     if units >= per_day {
         units -= per_day;
@@ -2937,9 +3199,14 @@ fn format_date(serial: f64, fmt: &str) -> Option<String> {
                         k += 1;
                     }
                     if k > 0 {
-                        let fk = frac / 10i64.pow((frac_digits - k) as u32);
+                        // 有効桁は frac_digits まで（残りは 0 を並べる）。
+                        let kc = k.min(frac_digits);
+                        let fk = frac / 10i64.pow((frac_digits - kc) as u32);
                         out.push('.');
-                        out.push_str(&format!("{:0width$}", fk, width = k));
+                        out.push_str(&format!("{:0width$}", fk, width = kc));
+                        for _ in 0..(k - kc) {
+                            out.push('0');
+                        }
                         i += 1 + k;
                     }
                 }
@@ -3308,6 +3575,12 @@ fn text(name: &str, vals: &[Value], expanded: &mut u64, limit: u64) -> Result<Va
             }
             let needle = vals[0].to_text();
             let hay = vals[1].to_text();
+            // 文字列のコピーと走査（前処理）を予算に計上する。
+            charge(
+                expanded,
+                hay.chars().count() as u64 + needle.chars().count() as u64,
+                limit,
+            )?;
             let start_f = if vals.len() >= 3 {
                 vals[2].to_number()?
             } else {
@@ -3322,13 +3595,7 @@ fn text(name: &str, vals: &[Value], expanded: &mut u64, limit: u64) -> Result<Va
                 return Ok(Value::err("#VALUE!"));
             }
             let pos = if name == "FIND" {
-                // 大文字小文字を区別して部分一致を探す。`str::find` は線形時間で、
-                // 検索量を評価全体の予算に計上する。
-                charge(
-                    expanded,
-                    hay_chars.len() as u64 + needle.chars().count() as u64 + 1,
-                    limit,
-                )?;
+                // 大文字小文字を区別して部分一致を探す（`str::find` は線形時間）。
                 if needle.is_empty() {
                     Some(start)
                 } else {
@@ -3339,7 +3606,7 @@ fn text(name: &str, vals: &[Value], expanded: &mut u64, limit: u64) -> Result<Va
                 }
             } else {
                 // SEARCH: 開始位置より後ろだけを対象に、大文字小文字を無視して
-                // ワイルドカード（* ? ~）で探す。
+                // ワイルドカード（* ? ~）で探す（DP のステップ数も予算に計上）。
                 search_wildcard(&needle, &hay_chars[start..], 0, expanded, limit)?
                     .map(|i| start + i)
             };
@@ -5227,12 +5494,12 @@ mod tests {
         // IFNA は #N/A 以外を保持し、配列の代替値にも対応
         assert_eq!(eval("=IFNA(1/0,5)"), "#DIV/0!");
         assert_eq!(eval("=SUM(IFNA({#N/A,1},{10,20}))"), "11");
-        // 不揃い和集合の予算境界: 範囲 B1:B2(2) + 和集合(3) + 結果(3) = 8
+        // 不揃い和集合の予算境界: 範囲 B1:B2(2) + 参照解決(2) + 和集合(3) + 結果(3) = 10
         let mut book = FormulaBook::open(&bytes).unwrap();
-        book.max_eval_cells = 7;
+        book.max_eval_cells = 9;
         assert!(book.eval(Some("Data"), "=(A1,B1:B2)+1").is_err());
         let mut book = FormulaBook::open(&bytes).unwrap();
-        book.max_eval_cells = 8;
+        book.max_eval_cells = 10;
         let r = book.eval(Some("Data"), "=(A1,B1:B2)+1");
         assert!(r.is_ok(), "unexpected: {:?}", r.err());
         // TEXTJOIN の区切り込み 32,767 / 32,768 文字の境界
@@ -5280,15 +5547,18 @@ mod tests {
         assert_eq!(eval("=ROW(Data!2:2)"), "2");
         assert_eq!(eval("=SUMIF(A1:C1,\">0\",2:2)"), "8");
         assert_eq!(eval("=SUM(Sheet2!2:2)"), "#REF!");
-        // 全列参照の空白を数える条件は切り詰めずに評価制限にする
-        for expr in [
-            "=COUNTBLANK(A:A)",
-            "=COUNTIF(A:A,\"\")",
-            "=COUNTIF(A:A,\"=\")",
-        ] {
+        // 全列参照の空白を数える条件は未使用セルも空白として数える
+        assert_eq!(eval("=COUNTBLANK(A:A)"), "1048573");
+        assert_eq!(eval("=COUNTIF(A:A,\"\")"), "1048573");
+        assert_eq!(eval("=COUNTIF(A:A,\"=\")"), "1048573");
+        // 論理セル数が予算を超える場合は評価制限エラー
+        for expr in ["=COUNTBLANK(A:A)", "=COUNTIF(A:A,\"\")"] {
             let mut book = FormulaBook::open(&bytes).unwrap();
+            book.max_eval_cells = 1000;
             assert!(book.eval(Some("Data"), expr).is_err(), "{}", expr);
         }
+        // 全行参照の COUNTBLANK は未使用の列も空白として数える
+        assert_eq!(eval("=COUNTBLANK(2:2)"), "16373");
         // 空白に一致しない条件は従来どおり切り詰めて集計できる
         assert_eq!(eval("=COUNTIF(A:A,\">0\")"), "3");
         assert_eq!(eval("=COUNTBLANK(A1:A3)"), "0");
@@ -5354,12 +5624,12 @@ mod tests {
         // FIND / SEARCH の累計予算
         let hay = "a".repeat(100) + "b";
         let mut book = FormulaBook::open(&bytes).unwrap();
-        book.max_eval_cells = 102;
+        book.max_eval_cells = 101;
         assert!(book
             .eval(Some("Data"), &format!("=FIND(\"b\",\"{}\")", hay))
             .is_err());
         let mut book = FormulaBook::open(&bytes).unwrap();
-        book.max_eval_cells = 103;
+        book.max_eval_cells = 102;
         assert_eq!(
             book.eval(Some("Data"), &format!("=FIND(\"b\",\"{}\")", hay))
                 .unwrap()
@@ -5367,17 +5637,80 @@ mod tests {
             "101"
         );
         let mut book = FormulaBook::open(&bytes).unwrap();
-        book.max_eval_cells = 203;
+        book.max_eval_cells = 305;
         assert!(book
             .eval(Some("Data"), &format!("=SEARCH(\"b\",\"{}\")", hay))
             .is_err());
         let mut book = FormulaBook::open(&bytes).unwrap();
-        book.max_eval_cells = 204;
+        book.max_eval_cells = 306;
         assert_eq!(
             book.eval(Some("Data"), &format!("=SEARCH(\"b\",\"{}\")", hay))
                 .unwrap()
                 .to_display(),
             "101"
+        );
+    }
+
+    #[test]
+    fn review_round4_fixes() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/eval.xlsx"
+        ))
+        .expect("fixture");
+        // TEXT の小数秒（非ゼロ・繰り上がり・過大桁）
+        assert_eq!(eval("=TEXT(1.234/86400,\"ss.000\")"), "01.234");
+        assert_eq!(eval("=TEXT(59.9999/86400,\"ss.000\")"), "00.000");
+        let long = format!("=TEXT(0.5,\"ss.{}\")", "0".repeat(64));
+        assert_eq!(eval(&long), format!("00.{}", "0".repeat(64)));
+        // 定義名の交差が指数的に増えない（解決結果を再利用する）
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.names
+            .insert("_X0".to_string(), "Data!$A$1".to_string());
+        for k in 1..=30 {
+            book.names
+                .insert(format!("_X{}", k), format!("_X{} _X{}", k - 1, k - 1));
+        }
+        assert_eq!(
+            book.eval(Some("Data"), "=ROW(_X30)").unwrap().to_display(),
+            "1"
+        );
+        // 入れ子の和集合と、複数エリアの定義名
+        assert_eq!(eval("=SUM((A1,(A2,A3)))"), "6");
+        assert_eq!(eval("=SUM((MyRange,C1:C3))"), "15");
+        // 参照自体のエラーは #REF!、セル値のエラーは範囲の要素
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.names
+            .insert("BROKEN".to_string(), "=#REF!".to_string());
+        assert_eq!(
+            book.eval(Some("Data"), "=SUM((A1,BROKEN))")
+                .unwrap()
+                .to_display(),
+            "#REF!"
+        );
+        assert_eq!(eval("=COUNT((A1,Data:Missing!A1))"), "#REF!");
+        assert_eq!(eval("=COUNT((A1,F2))"), "1");
+        // 全列参照の形状は論理寸法で検証する
+        assert_eq!(eval("=COUNTIFS(Data!A:A,\">0\",Other!A:A,\">0\")"), "2");
+        // 全行参照の条件で対象範囲を左上から論理形状に展開する
+        assert_eq!(eval("=SUMIF(Other!1:1,\"\",Data!A1)"), "45462.23");
+        // 全行・全列参照の空白数
+        assert_eq!(eval("=COUNTIF(2:2,\"\")"), "16373");
+        assert_eq!(eval("=COUNTBLANK(A2:Z2)"), "15");
+        // 関数名と `(` の間の空白
+        assert_eq!(eval("=SUM (1)"), "1");
+        assert_eq!(eval("=A1 (A1)"), "1");
+        // 開始位置が範囲外でも前処理は予算に計上する
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.max_eval_cells = 3;
+        assert!(book.eval(Some("Data"), "=FIND(\"b\",\"abc\",4)").is_err());
+        let mut book = FormulaBook::open(&bytes).unwrap();
+        book.max_eval_cells = 4;
+        assert_eq!(
+            book.eval(Some("Data"), "=FIND(\"b\",\"abc\",4)")
+                .unwrap()
+                .to_display(),
+            "#VALUE!"
         );
     }
 
