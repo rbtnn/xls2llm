@@ -6,14 +6,14 @@ use crate::json::Json;
 
 pub mod formula;
 mod cellref;
-mod json;
+pub mod json;
 pub mod vba;
 pub mod vba_lint;
 pub mod xls_forms;
 mod zipread;
 
-const DEFAULT_MAX_ROWS: usize = 500;
-const DEFAULT_MAX_COLS: usize = 100;
+pub const DEFAULT_MAX_ROWS: usize = 500;
+pub const DEFAULT_MAX_COLS: usize = 100;
 
 /// calamine 0.41 の `worksheet_range` はキャッシュ値のない数式セルを
 /// 範囲に含めないため、値の範囲と数式の範囲の和集合を表示範囲とする。
@@ -653,7 +653,7 @@ fn data_json(v: Option<&Data>) -> Json {
     }
 }
 
-fn form_control_json(c: &xls_forms::XlsFormControl) -> Json {
+pub fn form_control_json(c: &xls_forms::XlsFormControl) -> Json {
     Json::object(vec![
         ("sheet", Json::str(c.sheet.clone())),
         ("objectId", Json::int(c.object_id)),

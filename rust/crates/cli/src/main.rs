@@ -4,11 +4,9 @@ use std::io::Write as IoWrite;
 use std::path::Path;
 use std::process::exit;
 use xls2llm_core::formula::eval_formula;
-use xls2llm_core::{render_workbook, Options};
+use xls2llm_core::{render_workbook, Options, DEFAULT_MAX_COLS, DEFAULT_MAX_ROWS};
 
-const VERSION: &str = "xls2llm 0.6.0";
-const DEFAULT_MAX_ROWS: usize = 500;
-const DEFAULT_MAX_COLS: usize = 100;
+const VERSION: &str = concat!("xls2llm ", env!("CARGO_PKG_VERSION"));
 
 fn main() {
     let mut args: Vec<String> = env::args().skip(1).collect();

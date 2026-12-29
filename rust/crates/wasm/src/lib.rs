@@ -1,7 +1,8 @@
 use std::slice;
-use xls2llm_core::xls_forms::{form_type_name, read_xls_form_controls_bytes};
 use xls2llm_core::formula::eval_formula;
-use xls2llm_core::{parse_workbook_json, render_workbook, Options};
+use xls2llm_core::json::Json;
+use xls2llm_core::xls_forms::read_xls_form_controls_bytes;
+use xls2llm_core::{form_control_json, parse_workbook_json, render_workbook, Options};
 
 fn pack_string(s: String) -> u64 {
     let mut bytes = s.into_bytes().into_boxed_slice();
@@ -11,22 +12,8 @@ fn pack_string(s: String) -> u64 {
     ((ptr as u64) << 32) | (len as u64 & 0xFFFF_FFFF)
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
+fn error_json(message: &str) -> u64 {
+    pack_string(Json::object(vec![("error", Json::str(message))]).to_json_string())
 }
 
 #[no_mangle]
@@ -54,18 +41,23 @@ pub unsafe extern "C" fn xls2llm_free_result(ptr: *mut u8, len: usize) {
     xls2llm_free(ptr, len);
 }
 
+fn input_slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if len == 0 || ptr.is_null() {
+        &[]
+    } else {
+        // SAFETY: 呼び出し側が `len` バイト以上の読み取り可能な領域を渡す契約。
+        unsafe { slice::from_raw_parts(ptr, len) }
+    }
+}
+
 /// # Safety
 /// `ptr` は `len` バイト以上の読み取り可能な領域を指すこと（`len == 0` なら NULL でもよい）。
 #[no_mangle]
 pub unsafe extern "C" fn xls2llm_render_markdown(ptr: *const u8, len: usize) -> u64 {
-    let data = if len == 0 || ptr.is_null() {
-        &[][..]
-    } else {
-        slice::from_raw_parts(ptr, len)
-    };
+    let data = input_slice(ptr, len);
     match render_workbook(data, "", &Options::default()) {
         Ok(md) => pack_string(md),
-        Err(e) => pack_string(format!("{{\"error\":\"{}\"}}", json_escape(&e.to_string()))),
+        Err(e) => error_json(&e.to_string()),
     }
 }
 
@@ -73,43 +65,13 @@ pub unsafe extern "C" fn xls2llm_render_markdown(ptr: *const u8, len: usize) -> 
 /// `ptr` は `len` バイト以上の読み取り可能な領域を指すこと（`len == 0` なら NULL でもよい）。
 #[no_mangle]
 pub unsafe extern "C" fn xls2llm_read_form_controls(ptr: *const u8, len: usize) -> u64 {
-    let data = if len == 0 || ptr.is_null() {
-        &[][..]
-    } else {
-        slice::from_raw_parts(ptr, len)
-    };
+    let data = input_slice(ptr, len);
     match read_xls_form_controls_bytes(data) {
         Ok(controls) => {
-            let mut out = String::from("[");
-            for (i, c) in controls.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str("{\"sheet\":\"");
-                out.push_str(&json_escape(&c.sheet));
-                out.push_str("\",\"objectId\":");
-                out.push_str(&c.object_id.to_string());
-                out.push_str(",\"objectType\":");
-                out.push_str(&c.object_type.to_string());
-                out.push_str(",\"kind\":\"");
-                out.push_str(&json_escape(&form_type_name(c.object_type)));
-                out.push_str("\",\"optionIndex\":");
-                match c.option_index {
-                    Some(v) => out.push_str(&v.to_string()),
-                    None => out.push_str("null"),
-                }
-                out.push_str(",\"checked\":");
-                match c.checked {
-                    Some(true) => out.push_str("true"),
-                    Some(false) => out.push_str("false"),
-                    None => out.push_str("null"),
-                }
-                out.push('}');
-            }
-            out.push(']');
-            pack_string(out)
+            let items: Vec<Json> = controls.iter().map(form_control_json).collect();
+            pack_string(Json::array(items).to_json_string())
         }
-        Err(e) => pack_string(format!("{{\"error\":\"{}\"}}", json_escape(&e))),
+        Err(e) => error_json(&e),
     }
 }
 
@@ -117,17 +79,12 @@ pub unsafe extern "C" fn xls2llm_read_form_controls(ptr: *const u8, len: usize) 
 /// `ptr` は `len` バイト以上の読み取り可能な領域を指すこと（`len == 0` なら NULL でもよい）。
 #[no_mangle]
 pub unsafe extern "C" fn xls2llm_parse_workbook(ptr: *const u8, len: usize) -> u64 {
-    let data = if len == 0 || ptr.is_null() {
-        &[][..]
-    } else {
-        slice::from_raw_parts(ptr, len)
-    };
+    let data = input_slice(ptr, len);
     match parse_workbook_json(data) {
         Ok(json) => pack_string(json),
-        Err(e) => pack_string(format!("{{\"error\":\"{}\"}}", json_escape(&e.to_string()))),
+        Err(e) => error_json(&e.to_string()),
     }
 }
-
 
 /// # Safety
 /// `ptr` / `sheet_ptr` / `expr_ptr` はそれぞれの長さ以上の読み取り可能な領域を指すこと（長さ 0 なら NULL でもよい）。
@@ -140,36 +97,42 @@ pub unsafe extern "C" fn xls2llm_eval_formula(
     expr_ptr: *const u8,
     expr_len: usize,
 ) -> u64 {
-    let data = if len == 0 || ptr.is_null() {
-        &[][..]
-    } else {
-        slice::from_raw_parts(ptr, len)
-    };
+    let data = input_slice(ptr, len);
     let sheet = if sheet_len == 0 || sheet_ptr.is_null() {
         None
     } else {
-        std::str::from_utf8(slice::from_raw_parts(sheet_ptr, sheet_len)).ok()
+        std::str::from_utf8(input_slice(sheet_ptr, sheet_len)).ok()
     };
     let expr = if expr_len == 0 || expr_ptr.is_null() {
         ""
     } else {
-        match std::str::from_utf8(slice::from_raw_parts(expr_ptr, expr_len)) {
+        match std::str::from_utf8(input_slice(expr_ptr, expr_len)) {
             Ok(v) => v,
             Err(_) => {
                 return pack_string(
-                    "{\"ok\":false,\"error\":\"expression is not valid UTF-8\"}".to_string(),
+                    Json::object(vec![
+                        ("ok", Json::bool(false)),
+                        ("error", Json::str("expression is not valid UTF-8")),
+                    ])
+                    .to_json_string(),
                 )
             }
         }
     };
     match eval_formula(data, sheet, expr) {
-        Ok(value) => pack_string(format!(
-            "{{\"ok\":true,\"value\":\"{}\"}}",
-            json_escape(&value)
-        )),
-        Err(e) => pack_string(format!(
-            "{{\"ok\":false,\"error\":\"{}\"}}",
-            json_escape(&e)
-        )),
+        Ok(value) => pack_string(
+            Json::object(vec![
+                ("ok", Json::bool(true)),
+                ("value", Json::str(value)),
+            ])
+            .to_json_string(),
+        ),
+        Err(e) => pack_string(
+            Json::object(vec![
+                ("ok", Json::bool(false)),
+                ("error", Json::str(e)),
+            ])
+            .to_json_string(),
+        ),
     }
 }
