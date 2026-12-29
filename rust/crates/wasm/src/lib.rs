@@ -121,18 +121,11 @@ pub unsafe extern "C" fn xls2llm_eval_formula(
     };
     match eval_formula(data, sheet, expr) {
         Ok(value) => pack_string(
-            Json::object(vec![
-                ("ok", Json::bool(true)),
-                ("value", Json::str(value)),
-            ])
-            .to_json_string(),
+            Json::object(vec![("ok", Json::bool(true)), ("value", Json::str(value))])
+                .to_json_string(),
         ),
         Err(e) => pack_string(
-            Json::object(vec![
-                ("ok", Json::bool(false)),
-                ("error", Json::str(e)),
-            ])
-            .to_json_string(),
+            Json::object(vec![("ok", Json::bool(false)), ("error", Json::str(e))]).to_json_string(),
         ),
     }
 }
